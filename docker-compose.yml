@@ -3,6 +3,7 @@ services:
     image: robodog-slam-web-interface:latest
     container_name: robodog-slam-web-interface
     build: .
+    restart: unless-stopped
     ports:
       - "${PORT:-3000}:${PORT:-3000}"
     env_file:
