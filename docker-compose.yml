@@ -1,0 +1,15 @@
+services:
+  web:
+    image: robodog-slam-web-interface:latest
+    container_name: robodog-slam-web-interface
+    build: .
+    ports:
+      - "${PORT:-3000}:${PORT:-3000}"
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      - NODE_ENV=production
+      - PORT=${PORT:-3000}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
