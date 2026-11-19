@@ -2,6 +2,7 @@
 
 import { useCallback, useState } from "react";
 import { Gridmap2DPanel } from "@/components/Gridmap2DPanel";
+import { LocalizationNavView } from "@/components/LocalizationNavView";
 import { SavedMapsView } from "@/components/SavedMapsView";
 import {
   SlamViewer,
@@ -63,7 +64,9 @@ export function MainInterface({
   onOpenSettings,
   onLogout,
 }: MainInterfaceProps) {
-  const [activeView, setActiveView] = useState<"live" | "saved">("live");
+  const [activeView, setActiveView] = useState<
+    "live" | "saved" | "localization"
+  >("live");
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [consoleOpen, setConsoleOpen] = useState(true);
   const [rosStatus, setRosStatus] = useState<
@@ -106,7 +109,11 @@ export function MainInterface({
     ]);
   }, []);
 
-  const handleSlamAction = async (actionId: SlamActionId, label: string) => {
+  const runSshAction = async (
+    actionId: SlamActionId,
+    label: string,
+    extraParams?: { navLogDir?: string; navScriptPath?: string }
+  ) => {
     setConsoleOpen(true);
     setRunningActions((prev) => ({ ...prev, [actionId]: true }));
     appendLog("action", `[${label}] Running over SSH (${settings.sshHost}:${settings.sshPort})...`);
@@ -122,6 +129,7 @@ export function MainInterface({
           password: session.password,
           action: actionId,
           mapSavePath,
+          ...extraParams,
         }),
       });
 
@@ -229,6 +237,17 @@ export function MainInterface({
             >
               Saved Maps (.pgm / .pcd)
             </button>
+            <button
+              type="button"
+              onClick={() => setActiveView("localization")}
+              className={`rounded px-2.5 py-1 font-medium transition ${
+                activeView === "localization"
+                  ? "bg-sky-600 text-white"
+                  : "text-zinc-400 hover:text-zinc-200"
+              }`}
+            >
+              Localization & Nav
+            </button>
           </div>
           <div>
             <div className="flex items-center gap-2">
@@ -270,7 +289,7 @@ export function MainInterface({
                 key={action.id}
                 type="button"
                 disabled={busy && action.id !== "stop-slam"}
-                onClick={() => handleSlamAction(action.id, action.label)}
+                onClick={() => runSshAction(action.id, action.label)}
                 className={`rounded-md px-3 py-1.5 text-xs font-semibold shadow-sm transition disabled:cursor-not-allowed disabled:opacity-60 ${action.className}`}
               >
                 {busy ? `${action.label}...` : action.label}
@@ -636,6 +655,22 @@ export function MainInterface({
                 session={session}
                 settings={settings}
                 mapSavePath={mapSavePath}
+                onLog={appendLog}
+              />
+            </div>
+          )}
+
+          {activeView === "localization" && (
+            <div className="min-h-0 flex-1">
+              <LocalizationNavView
+                rosbridgeUrl={settings.rosbridgeUrl}
+                navRunning={Boolean(runningActions["start-nav"])}
+                onRunNavAction={(actionId, label, navLogDir, navScriptPath) =>
+                  void runSshAction(actionId, label, {
+                    navLogDir,
+                    navScriptPath,
+                  })
+                }
                 onLog={appendLog}
               />
             </div>

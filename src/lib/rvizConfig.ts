@@ -13,7 +13,7 @@ export interface PointCloudTopicConfig {
   topic: string;
   label: string;
   channel: "intensity" | "z";
-  transformer: "Intensity" | "FlatColor";
+  transformer: "Intensity" | "FlatColor" | "CoolGradient" | "WarmGradient";
   flatColor?: [number, number, number];
   autocompute: boolean;
   min: number;
@@ -33,12 +33,29 @@ export interface LogEntry {
 export const FIXED_FRAME = "map";
 export const BACKGROUND_COLOR = 0x303030;
 export const DEFAULT_MAP_SAVE_PATH = "/home/ysc/lite_cog/system/map";
+export const DEFAULT_NAV_LOG_DIR = "$HOME/robodog_ano/logs";
+export const DEFAULT_NAV_SCRIPT_PATH =
+  "~/lite_cog/system/scripts/nav/start_nav_map_tes_tf.sh";
 
 export type SlamActionId =
   | "start-slam"
   | "create-gridmap"
   | "save-map"
-  | "stop-slam";
+  | "stop-slam"
+  | "start-nav"
+  | "stop-nav";
+
+export interface RobotPose {
+  x: number;
+  y: number;
+  z: number;
+  qx: number;
+  qy: number;
+  qz: number;
+  qw: number;
+  yaw: number;
+  source: string;
+}
 
 export const INITIAL_VIEW = {
   distance: 48.87110137939453,
@@ -113,6 +130,45 @@ export const POINTCLOUD_TOPICS: PointCloudTopicConfig[] = [
     sizeM: 0.01,
     sizePx: 3,
     queueSize: 10,
+  },
+];
+
+export const LOCALIZATION_POINTCLOUD_TOPICS: PointCloudTopicConfig[] = [
+  {
+    topic: "/globalmap",
+    label: "Global Map (/globalmap)",
+    channel: "z",
+    transformer: "CoolGradient",
+    autocompute: true,
+    min: -1,
+    max: 3,
+    sizeM: 0.1,
+    sizePx: 3,
+    queueSize: 1,
+  },
+  {
+    topic: "/aligned_points",
+    label: "Aligned Points (/aligned_points)",
+    channel: "z",
+    transformer: "WarmGradient",
+    autocompute: true,
+    min: -1,
+    max: 3,
+    sizeM: 0.05,
+    sizePx: 4,
+    queueSize: 5,
+  },
+  {
+    topic: "/velodyne_points",
+    label: "Velodyne Points (/velodyne_points)",
+    channel: "intensity",
+    transformer: "Intensity",
+    autocompute: true,
+    min: 0,
+    max: 251,
+    sizeM: 0.01,
+    sizePx: 2,
+    queueSize: 5,
   },
 ];
 

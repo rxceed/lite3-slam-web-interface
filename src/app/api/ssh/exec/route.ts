@@ -1,6 +1,11 @@
 import { NextResponse } from "next/server";
 import { Client } from "ssh2";
-import { DEFAULT_MAP_SAVE_PATH, type SlamActionId } from "@/lib/rvizConfig";
+import {
+  DEFAULT_MAP_SAVE_PATH,
+  DEFAULT_NAV_LOG_DIR,
+  DEFAULT_NAV_SCRIPT_PATH,
+  type SlamActionId,
+} from "@/lib/rvizConfig";
 
 interface ExecRequest {
   host?: unknown;
@@ -9,6 +14,8 @@ interface ExecRequest {
   password?: unknown;
   action?: unknown;
   mapSavePath?: unknown;
+  navLogDir?: unknown;
+  navScriptPath?: unknown;
 }
 
 const VALID_ACTIONS = new Set<SlamActionId>([
@@ -16,27 +23,46 @@ const VALID_ACTIONS = new Set<SlamActionId>([
   "create-gridmap",
   "save-map",
   "stop-slam",
+  "start-nav",
+  "stop-nav",
 ]);
 
 function shellSingleQuote(value: string): string {
   return `'${value.replace(/'/g, `'\\''`)}'`;
 }
 
-function normalizeMapSavePath(raw: unknown): string | null {
-  if (raw === undefined || raw === null) return DEFAULT_MAP_SAVE_PATH;
+function normalizePathInput(raw: unknown, fallback: string): string | null {
+  if (raw === undefined || raw === null) return fallback;
   if (typeof raw !== "string") return null;
   const trimmed = raw.trim();
-  if (!trimmed) return DEFAULT_MAP_SAVE_PATH;
+  if (!trimmed) return fallback;
   if (/[\r\n\0]/.test(trimmed)) return null;
   const stripped = trimmed.length > 1 ? trimmed.replace(/\/+$/, "") : trimmed;
-  return stripped || DEFAULT_MAP_SAVE_PATH;
+  return stripped || fallback;
+}
+
+function toBashHomePath(value: string): string {
+  if (value === "~" || value === "$HOME") {
+    return `"$HOME"`;
+  }
+  if (value.startsWith("~/")) {
+    return `"$HOME"/${shellSingleQuote(value.slice(2))}`;
+  }
+  if (value.startsWith("$HOME/")) {
+    return `"$HOME"/${shellSingleQuote(value.slice(6))}`;
+  }
+  return shellSingleQuote(value);
 }
 
 function buildActionScript(
   action: SlamActionId,
-  mapSavePath: string
+  mapSavePath: string,
+  navLogDir: string,
+  navScriptPath: string
 ): { script: string; stdinInput?: string } {
   const quotedMapDir = shellSingleQuote(mapSavePath);
+  const quotedNavLogDir = toBashHomePath(navLogDir);
+  const quotedNavScript = toBashHomePath(navScriptPath);
 
   switch (action) {
     case "start-slam":
@@ -118,6 +144,57 @@ function buildActionScript(
           `echo "Stopped hdl_graph_slam and octomap nodes/processes."`,
         ].join("\n"),
       };
+
+    case "start-nav":
+      return {
+        script: [
+          `#!/bin/bash`,
+          ``,
+          `# Define paths for ROS and PIDs`,
+          `source /opt/ros/noetic/setup.bash`,
+          ``,
+          `NAV_PID="/tmp/nav_process.pid"`,
+          `LOG_DIR=${quotedNavLogDir}`,
+          `NAV_SCRIPT=${quotedNavScript}`,
+          `NAV_DIR="$(dirname "$NAV_SCRIPT")"`,
+          `NAV_FILE="$(basename "$NAV_SCRIPT")"`,
+          ``,
+          `mkdir -p "$LOG_DIR"`,
+          ``,
+          `# 4. Start Navigation`,
+          `echo "Starting Navigation..."`,
+          `cd "$NAV_DIR" || exit`,
+          `./"$NAV_FILE" > "$LOG_DIR/nav.log" 2>&1 &`,
+          `echo $! > "$NAV_PID"`,
+          ``,
+          `echo "---------------------------------------"`,
+          `echo "Nav are running in background!"`,
+          `echo "Check logs at: $LOG_DIR"`,
+          `echo "---------------------------------------"`,
+        ].join("\n"),
+      };
+
+    case "stop-nav":
+      return {
+        script: [
+          `#!/bin/bash`,
+          `source /opt/ros/noetic/setup.bash`,
+          `NAV_PID="/tmp/nav_process.pid"`,
+          `if [ -f "$NAV_PID" ]; then`,
+          `  PID="$(cat "$NAV_PID" 2>/dev/null)"`,
+          `  if [ -n "$PID" ]; then`,
+          `    pkill -TERM -P "$PID" 2>/dev/null || true`,
+          `    kill -TERM "$PID" 2>/dev/null || true`,
+          `  fi`,
+          `  rm -f "$NAV_PID"`,
+          `fi`,
+          `for node in $(rosnode list 2>/dev/null | grep -E 'hdl_localization|globalmap_server|velodyne_nodelet_manager|rslidar_nodelet_manager|move_base|map_server|amcl'); do`,
+          `  rosnode kill "$node" 2>/dev/null || true`,
+          `done`,
+          `pkill -SIGINT -f "hdl_localization|start_nav_map_tes_tf" 2>/dev/null || true`,
+          `echo "Stopped Navigation and hdl_localization processes."`,
+        ].join("\n"),
+      };
   }
 }
 
@@ -142,7 +219,12 @@ export async function POST(request: Request) {
     VALID_ACTIONS.has(body.action as SlamActionId)
       ? (body.action as SlamActionId)
       : null;
-  const mapSavePath = normalizeMapSavePath(body.mapSavePath);
+  const mapSavePath = normalizePathInput(body.mapSavePath, DEFAULT_MAP_SAVE_PATH);
+  const navLogDir = normalizePathInput(body.navLogDir, DEFAULT_NAV_LOG_DIR);
+  const navScriptPath = normalizePathInput(
+    body.navScriptPath,
+    DEFAULT_NAV_SCRIPT_PATH
+  );
 
   if (
     !host ||
@@ -150,6 +232,8 @@ export async function POST(request: Request) {
     !password ||
     !action ||
     !mapSavePath ||
+    !navLogDir ||
+    !navScriptPath ||
     !Number.isInteger(port) ||
     port < 1 ||
     port > 65535
@@ -158,13 +242,18 @@ export async function POST(request: Request) {
       {
         ok: false,
         error:
-          "Valid host, port, username, password, action, and mapSavePath are required.",
+          "Valid host, port, username, password, action, mapSavePath, navLogDir, and navScriptPath are required.",
       },
       { status: 400 }
     );
   }
 
-  const { script, stdinInput } = buildActionScript(action, mapSavePath);
+  const { script, stdinInput } = buildActionScript(
+    action,
+    mapSavePath,
+    navLogDir,
+    navScriptPath
+  );
   const command = `bash -lc ${shellSingleQuote(script)}`;
   const encoder = new TextEncoder();
 

@@ -146,7 +146,7 @@ export function parsePointCloud2(
     rawPositions[outIdx + 1] = y;
     rawPositions[outIdx + 2] = z;
 
-    if (config.transformer === "Intensity") {
+    if (config.transformer !== "FlatColor") {
       const val =
         config.channel === "z"
           ? z
@@ -182,11 +182,20 @@ export function parsePointCloud2(
 
   for (let i = 0; i < validCount; i++) {
     const norm = Math.max(0, Math.min(1, (channelValues[i] - lo) / span));
-    const [r, g, b] = hsvToRgb((1 - norm) * 0.83, 1, 1);
+    let rgb: [number, number, number];
+    if (config.transformer === "CoolGradient") {
+      // Deep slate-blue -> bright cyan
+      rgb = [0.18 + norm * 0.14, 0.38 + norm * 0.52, 0.68 + norm * 0.32];
+    } else if (config.transformer === "WarmGradient") {
+      // Crimson-orange -> bright gold
+      rgb = [0.95 + norm * 0.05, 0.22 + norm * 0.63, 0.12 + norm * 0.16];
+    } else {
+      rgb = hsvToRgb((1 - norm) * 0.83, 1, 1);
+    }
     const cIdx = i * 3;
-    colors[cIdx] = r;
-    colors[cIdx + 1] = g;
-    colors[cIdx + 2] = b;
+    colors[cIdx] = rgb[0];
+    colors[cIdx + 1] = rgb[1];
+    colors[cIdx + 2] = rgb[2];
   }
 
   return { positions, colors, count: validCount };
