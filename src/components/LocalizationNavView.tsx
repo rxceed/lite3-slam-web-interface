@@ -4,7 +4,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import * as THREE from "three";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 import { Potree } from "potree-core";
-import { Ros, Topic } from "roslib";
+import { Ros, Service, Topic } from "roslib";
 import { parsePointCloud2, type RosPointCloud2Message } from "@/lib/pointCloudParser";
 import {
   BACKGROUND_COLOR,
@@ -52,6 +52,48 @@ interface LaserScanMessage {
   ranges: number[];
 }
 
+interface NavPoseStamped {
+  header?: { frame_id?: string };
+  pose?: {
+    position?: { x: number; y: number; z: number };
+    orientation?: { x: number; y: number; z: number; w: number };
+  };
+}
+
+interface NavPathMessage {
+  header?: { frame_id?: string };
+  poses?: NavPoseStamped[];
+}
+
+interface GetPlanRequest {
+  start: NavPoseStamped;
+  goal: NavPoseStamped;
+  tolerance: number;
+}
+
+interface GetPlanResponse {
+  plan?: NavPathMessage;
+}
+
+interface PendingGoalState {
+  x: number;
+  y: number;
+  yaw: number;
+  status: "planning" | "ready";
+}
+
+interface DynamicReconfigureConfig {
+  bools: Array<{ name: string; value: boolean }>;
+  ints: Array<{ name: string; value: number }>;
+  strs: Array<{ name: string; value: string }>;
+  doubles: Array<{ name: string; value: number }>;
+  groups: Array<Record<string, unknown>>;
+}
+
+interface DynamicReconfigureRequest {
+  config: DynamicReconfigureConfig;
+}
+
 type Tool2DMode = "pan" | "pose_estimate" | "nav_goal";
 
 interface LocalizationNavViewProps {
@@ -66,7 +108,7 @@ interface LocalizationNavViewProps {
   onLog: (level: LogEntry["level"], message: string) => void;
 }
 
-const LOC_TF_FRAMES = ["map", "odom", "base_link", "velodyne"] as const;
+const LOC_TF_FRAMES = ["map", "odom", "base_link", "rslidar", "velodyne"] as const;
 const LOC_GRIDMAP_TOPICS = ["/map", "/projected_map"] as const;
 const MAX_TRAIL_POINTS = 500;
 const MAX_2D_SCAN_POINTS = 1500;
@@ -167,13 +209,64 @@ function disposeObject3D(obj: THREE.Object3D): void {
   });
 }
 
-function buildRobotMarker(): THREE.Group {
+function drawRobotIndicator2D(
+  ctx: CanvasRenderingContext2D,
+  sx: number,
+  sy: number,
+  heading: number,
+  haloFill: string,
+  haloStroke: string,
+  wedgeFill: string,
+  wedgeStroke: string,
+  label: string
+): void {
+  ctx.save();
+  ctx.translate(sx, sy);
+
+  ctx.beginPath();
+  ctx.arc(0, 0, 12, 0, Math.PI * 2);
+  ctx.fillStyle = haloFill;
+  ctx.fill();
+  ctx.lineWidth = 1.5;
+  ctx.strokeStyle = haloStroke;
+  ctx.stroke();
+
+  ctx.rotate(heading);
+  ctx.beginPath();
+  ctx.moveTo(14, 0);
+  ctx.lineTo(-7, -7);
+  ctx.lineTo(-3, 0);
+  ctx.lineTo(-7, 7);
+  ctx.closePath();
+  ctx.fillStyle = wedgeFill;
+  ctx.fill();
+  ctx.lineWidth = 1.5;
+  ctx.strokeStyle = wedgeStroke;
+  ctx.stroke();
+
+  ctx.restore();
+
+  ctx.save();
+  ctx.font = "10px monospace";
+  ctx.fillStyle = "rgba(9, 9, 11, 0.8)";
+  const tw = ctx.measureText(label).width + 8;
+  ctx.fillRect(sx + 13, sy - 9, tw, 15);
+  ctx.fillStyle = haloStroke;
+  ctx.fillText(label, sx + 17, sy + 2);
+  ctx.restore();
+}
+
+function buildRobotMarker(
+  bodyColor: number,
+  coneColor: number,
+  ringColor: number,
+  label: string
+): THREE.Group {
   const group = new THREE.Group();
 
-  // Robodog chassis footprint
   const bodyGeo = new THREE.BoxGeometry(0.62, 0.34, 0.24);
   const bodyMat = new THREE.MeshBasicMaterial({
-    color: 0x06b6d4,
+    color: bodyColor,
     transparent: true,
     opacity: 0.85,
   });
@@ -181,23 +274,25 @@ function buildRobotMarker(): THREE.Group {
   body.position.z = 0.16;
   group.add(body);
 
-  // Heading cone pointing along +X
   const coneGeo = new THREE.ConeGeometry(0.16, 0.45, 16);
   coneGeo.rotateZ(-Math.PI / 2);
-  const coneMat = new THREE.MeshBasicMaterial({ color: 0x34d399 });
+  const coneMat = new THREE.MeshBasicMaterial({ color: coneColor });
   const cone = new THREE.Mesh(coneGeo, coneMat);
   cone.position.set(0.52, 0, 0.18);
   group.add(cone);
 
-  // Ground beacon ring
   const ringGeo = new THREE.RingGeometry(0.45, 0.54, 32);
   const ringMat = new THREE.MeshBasicMaterial({
-    color: 0x22d3ee,
+    color: ringColor,
     side: THREE.DoubleSide,
   });
   const ring = new THREE.Mesh(ringGeo, ringMat);
   ring.position.z = 0.02;
   group.add(ring);
+
+  const sprite = createTextSprite(label);
+  sprite.position.set(0, 0, 0.85);
+  group.add(sprite);
 
   return group;
 }
@@ -221,10 +316,14 @@ export function LocalizationNavView({
     return initial;
   });
   const [pointCounts, setPointCounts] = useState<Record<string, number>>({});
-  const [robotPose, setRobotPose] = useState<RobotPose | null>(null);
+  const [baseLinkPose, setBaseLinkPose] = useState<RobotPose | null>(null);
+  const [odomPose, setOdomPose] = useState<RobotPose | null>(null);
   const [gridmapTopic, setGridmapTopic] = useState<string>("/map");
   const [show2dScan, setShow2dScan] = useState(true);
   const [tool2dMode, setTool2dMode] = useState<Tool2DMode>("pan");
+  const [autoPublishGoal, setAutoPublishGoal] = useState(false);
+  const [pendingGoal, setPendingGoal] = useState<PendingGoalState | null>(null);
+  const [planPoseCount, setPlanPoseCount] = useState(0);
   const [mapInfo, setMapInfo] = useState<{
     width: number;
     height: number;
@@ -260,19 +359,30 @@ export function LocalizationNavView({
     originYaw: number;
   } | null>(null);
 
-  const robotPoseRef = useRef<RobotPose | null>(null);
+  const mapDataRef = useRef<number[] | null>(null);
+  const baseLinkPoseRef = useRef<RobotPose | null>(null);
+  const odomPoseRef = useRef<RobotPose | null>(null);
   const trailRef = useRef<Array<{ x: number; y: number; z: number }>>([]);
   const scan2dPointsRef = useRef<Float32Array>(new Float32Array(0));
+  const globalPlanRef = useRef<Array<{ x: number; y: number; z: number }>>([]);
   const lastEstimatedPoseRef = useRef<{ x: number; y: number; yaw: number } | null>(null);
   const lastNavGoalRef = useRef<{ x: number; y: number; yaw: number } | null>(null);
 
   const initialPosePubRef = useRef<Topic | null>(null);
   const navGoalPubRef = useRef<Topic | null>(null);
+  const moveBaseCancelPubRef = useRef<Topic | null>(null);
+  const makePlanClientRef = useRef<Service<GetPlanRequest, GetPlanResponse> | null>(null);
+  const fallbackMakePlanClientRef = useRef<Service<GetPlanRequest, GetPlanResponse> | null>(null);
+  const clearCostmapsClientRef = useRef<Service<Record<string, never>, unknown> | null>(null);
+  const globalPlannerReconfClientRef = useRef<Service<DynamicReconfigureRequest, unknown> | null>(null);
+  const plannerRestoredRef = useRef(false);
+  const tfTreeRef = useRef<TFTree | null>(null);
 
   const showTfRef = useRef(showTf);
   const followRobotRef = useRef(followRobot);
   const cloudVisRef = useRef(cloudVisibility);
   const show2dScanRef = useRef(show2dScan);
+  const autoPublishGoalRef = useRef(autoPublishGoal);
   const onLogRef = useRef(onLog);
 
   useEffect(() => {
@@ -280,7 +390,8 @@ export function LocalizationNavView({
     followRobotRef.current = followRobot;
     cloudVisRef.current = cloudVisibility;
     show2dScanRef.current = show2dScan;
-  }, [showTf, followRobot, cloudVisibility, show2dScan]);
+    autoPublishGoalRef.current = autoPublishGoal;
+  }, [showTf, followRobot, cloudVisibility, show2dScan, autoPublishGoal]);
 
   useEffect(() => {
     onLogRef.current = onLog;
@@ -289,6 +400,7 @@ export function LocalizationNavView({
   const threeApiRef = useRef<{
     resetCamera: () => void;
     syncVisibility: () => void;
+    updateGlobalPlan3D: (pts: Array<{ x: number; y: number; z: number }>) => void;
   } | null>(null);
 
   const worldToMapPixel = useCallback(
@@ -356,10 +468,11 @@ export function LocalizationNavView({
         canvas.height / 2
       );
 
-      if (robotPoseRef.current) {
+      const activePose = baseLinkPoseRef.current ?? odomPoseRef.current;
+      if (activePose) {
         ctx.fillStyle = "#22d3ee";
         ctx.fillText(
-          `Robot pose (${robotPoseRef.current.source}): X=${robotPoseRef.current.x.toFixed(2)} Y=${robotPoseRef.current.y.toFixed(2)}`,
+          `Robot pose (${activePose.source}): X=${activePose.x.toFixed(2)} Y=${activePose.y.toFixed(2)}`,
           canvas.width / 2,
           canvas.height / 2 + 22
         );
@@ -405,6 +518,37 @@ export function LocalizationNavView({
       }
     }
 
+    // Draw /move_base/GlobalPlanner/plan path polyline
+    if (globalPlanRef.current.length > 1) {
+      const planPts = globalPlanRef.current;
+      ctx.save();
+      ctx.beginPath();
+      for (let i = 0; i < planPts.length; i++) {
+        const { px, py } = worldToMapPixel(planPts[i].x, planPts[i].y, info);
+        const sx = offsetX + px * scale;
+        const sy = offsetY + py * scale;
+        if (i === 0) ctx.moveTo(sx, sy);
+        else ctx.lineTo(sx, sy);
+      }
+      ctx.strokeStyle = "#38bdf8";
+      ctx.lineWidth = 2.5;
+      ctx.lineJoin = "round";
+      ctx.lineCap = "round";
+      ctx.stroke();
+
+      ctx.fillStyle = "#bae6fd";
+      const step = Math.max(1, Math.floor(planPts.length / 40));
+      for (let i = 0; i < planPts.length; i += step) {
+        const { px, py } = worldToMapPixel(planPts[i].x, planPts[i].y, info);
+        const sx = offsetX + px * scale;
+        const sy = offsetY + py * scale;
+        ctx.beginPath();
+        ctx.arc(sx, sy, 2.2, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.restore();
+    }
+
     // Draw last published 2D Pose Estimate (/initialpose) and 2D Nav Goal
     if (lastEstimatedPoseRef.current) {
       const ep = lastEstimatedPoseRef.current;
@@ -446,48 +590,44 @@ export function LocalizationNavView({
       );
     }
 
-    // Draw Robot Marker in crisp screen coordinates on top of the 2D map
-    const pose = robotPoseRef.current;
-    if (pose) {
-      const { px, py } = worldToMapPixel(pose.x, pose.y, info);
-      const sx = offsetX + px * scale;
-      const sy = offsetY + py * scale;
-      const heading = -(pose.yaw - info.originYaw);
+    // Draw Odom Indicator (/odom) first, then base_link (TF) on top
+    const odom = odomPoseRef.current;
+    if (odom) {
+      const { px, py } = worldToMapPixel(odom.x, odom.y, info);
+      drawRobotIndicator2D(
+        ctx,
+        offsetX + px * scale,
+        offsetY + py * scale,
+        -(odom.yaw - info.originYaw),
+        "rgba(249, 115, 22, 0.18)",
+        "#f97316",
+        "#fbbf24",
+        "#78350f",
+        "odom"
+      );
+    }
 
-      ctx.save();
-      ctx.translate(sx, sy);
-
-      // Outer localization halo
-      ctx.beginPath();
-      ctx.arc(0, 0, 12, 0, Math.PI * 2);
-      ctx.fillStyle = "rgba(34, 211, 238, 0.2)";
-      ctx.fill();
-      ctx.lineWidth = 1.5;
-      ctx.strokeStyle = "#22d3ee";
-      ctx.stroke();
-
-      // Directional heading wedge
-      ctx.rotate(heading);
-      ctx.beginPath();
-      ctx.moveTo(14, 0);
-      ctx.lineTo(-7, -7);
-      ctx.lineTo(-3, 0);
-      ctx.lineTo(-7, 7);
-      ctx.closePath();
-      ctx.fillStyle = "#34d399";
-      ctx.fill();
-      ctx.lineWidth = 1.5;
-      ctx.strokeStyle = "#064e3b";
-      ctx.stroke();
-
-      ctx.restore();
+    const baseLink = baseLinkPoseRef.current;
+    if (baseLink) {
+      const { px, py } = worldToMapPixel(baseLink.x, baseLink.y, info);
+      drawRobotIndicator2D(
+        ctx,
+        offsetX + px * scale,
+        offsetY + py * scale,
+        -(baseLink.yaw - info.originYaw),
+        "rgba(34, 211, 238, 0.2)",
+        "#22d3ee",
+        "#34d399",
+        "#064e3b",
+        "base_link"
+      );
     }
   }, [gridmapTopic, worldToMapPixel]);
 
   const center2DOnRobot = useCallback(() => {
     const canvas = canvas2dRef.current;
     const info = mapInfoRef.current;
-    const pose = robotPoseRef.current;
+    const pose = baseLinkPoseRef.current ?? odomPoseRef.current;
     if (!canvas || !info || !pose) return;
     const { px, py } = worldToMapPixel(pose.x, pose.y, info);
     const scale = view2dRef.current.scale;
@@ -566,6 +706,7 @@ export function LocalizationNavView({
     const tfGroup = new THREE.Group();
     scene.add(tfGroup);
     const tfTree = new TFTree();
+    tfTreeRef.current = tfTree;
     const tfVisuals = new Map<
       string,
       { axes: THREE.AxesHelper; label: THREE.Sprite; arrowLine: THREE.Line }
@@ -598,10 +739,24 @@ export function LocalizationNavView({
       ensureTfVisual(frame);
     }
 
-    // Robot 3D Marker & Trajectory Trail
-    const robotMarker = buildRobotMarker();
-    robotMarker.visible = false;
-    scene.add(robotMarker);
+    // Robot 3D Markers (base_link + odom) & Trajectory Trail
+    const baseLinkMarker = buildRobotMarker(
+      0x06b6d4,
+      0x34d399,
+      0x22d3ee,
+      "base_link"
+    );
+    baseLinkMarker.visible = false;
+    scene.add(baseLinkMarker);
+
+    const odomMarker = buildRobotMarker(
+      0xf97316,
+      0xfbbf24,
+      0xf59e0b,
+      "odom"
+    );
+    odomMarker.visible = false;
+    scene.add(odomMarker);
 
     const trailGeometry = new THREE.BufferGeometry();
     trailGeometry.setAttribute(
@@ -615,6 +770,37 @@ export function LocalizationNavView({
     );
     trailLine.frustumCulled = false;
     scene.add(trailLine);
+
+    // 3D Global Planner Path (/move_base/GlobalPlanner/plan)
+    let maxPlanPts = 2000;
+    const planGeometry = new THREE.BufferGeometry();
+    planGeometry.setAttribute(
+      "position",
+      new THREE.BufferAttribute(new Float32Array(maxPlanPts * 3), 3)
+    );
+    planGeometry.setDrawRange(0, 0);
+    const globalPlanLine = new THREE.Line(
+      planGeometry,
+      new THREE.LineBasicMaterial({ color: 0x38bdf8 })
+    );
+    globalPlanLine.frustumCulled = false;
+    scene.add(globalPlanLine);
+
+    const updateGlobalPlan3D = (pts: Array<{ x: number; y: number; z: number }>) => {
+      if (pts.length > maxPlanPts) {
+        maxPlanPts = pts.length + 500;
+        planGeometry.setAttribute(
+          "position",
+          new THREE.BufferAttribute(new Float32Array(maxPlanPts * 3), 3)
+        );
+      }
+      const attr = planGeometry.getAttribute("position") as THREE.BufferAttribute;
+      for (let i = 0; i < pts.length; i++) {
+        attr.setXYZ(i, pts[i].x, pts[i].y, pts[i].z + 0.08);
+      }
+      attr.needsUpdate = true;
+      planGeometry.setDrawRange(0, pts.length);
+    };
 
     // PointClouds (/globalmap, /aligned_points, /velodyne_points)
     const pcObjects = new Map<
@@ -649,7 +835,7 @@ export function LocalizationNavView({
         entry.points.visible = cloudVisRef.current[topicName] ?? true;
       }
     };
-    threeApiRef.current = { resetCamera, syncVisibility };
+    threeApiRef.current = { resetCamera, syncVisibility, updateGlobalPlan3D };
     syncVisibility();
 
     const ro = new ResizeObserver((entries) => {
@@ -663,15 +849,15 @@ export function LocalizationNavView({
     });
     ro.observe(container);
 
-    let lastOdomAt = 0;
-    let lastUiUpdateAt = 0;
+    let lastBaseUiUpdateAt = 0;
+    let lastOdomUiUpdateAt = 0;
     let last2dRedrawAt = 0;
 
-    const recordPose = (nextPose: RobotPose) => {
-      robotPoseRef.current = nextPose;
-      robotMarker.visible = true;
-      robotMarker.position.set(nextPose.x, nextPose.y, nextPose.z);
-      robotMarker.quaternion.set(
+    const recordBaseLinkPose = (nextPose: RobotPose) => {
+      baseLinkPoseRef.current = nextPose;
+      baseLinkMarker.visible = true;
+      baseLinkMarker.position.set(nextPose.x, nextPose.y, nextPose.z);
+      baseLinkMarker.quaternion.set(
         nextPose.qx,
         nextPose.qy,
         nextPose.qz,
@@ -705,9 +891,31 @@ export function LocalizationNavView({
       }
 
       const now = performance.now();
-      if (now - lastUiUpdateAt > 120) {
-        lastUiUpdateAt = now;
-        setRobotPose(nextPose);
+      if (now - lastBaseUiUpdateAt > 120) {
+        lastBaseUiUpdateAt = now;
+        setBaseLinkPose(nextPose);
+      }
+      if (now - last2dRedrawAt > 100) {
+        last2dRedrawAt = now;
+        draw2D();
+      }
+    };
+
+    const recordOdomPose = (nextPose: RobotPose) => {
+      odomPoseRef.current = nextPose;
+      odomMarker.visible = true;
+      odomMarker.position.set(nextPose.x, nextPose.y, nextPose.z);
+      odomMarker.quaternion.set(
+        nextPose.qx,
+        nextPose.qy,
+        nextPose.qz,
+        nextPose.qw
+      );
+
+      const now = performance.now();
+      if (now - lastOdomUiUpdateAt > 120) {
+        lastOdomUiUpdateAt = now;
+        setOdomPose(nextPose);
       }
       if (now - last2dRedrawAt > 100) {
         last2dRedrawAt = now;
@@ -739,25 +947,31 @@ export function LocalizationNavView({
         }
       }
 
-      // Fallback pose from TF if /odom hasn't arrived in the last 1.5s
-      if (performance.now() - lastOdomAt > 1500) {
-        const baseState =
-          tfStates.find((s) => s.frameId === "base_link" && s.parentId !== null) ??
-          tfStates.find((s) => s.frameId === "velodyne" && s.parentId !== null);
-        if (baseState) {
-          const q = new THREE.Quaternion().setFromRotationMatrix(baseState.matrix);
-          recordPose({
-            x: baseState.position.x,
-            y: baseState.position.y,
-            z: baseState.position.z,
-            qx: q.x,
-            qy: q.y,
-            qz: q.z,
-            qw: q.w,
-            yaw: quaternionToYaw(q.x, q.y, q.z, q.w),
-            source: `tf:${baseState.frameId}`,
-          });
-        }
+      // Always track base_link in map frame from TF
+      const tfSourceFrame = tfTree.canTransform("base_link", FIXED_FRAME)
+        ? "base_link"
+        : tfTree.canTransform("rslidar", FIXED_FRAME)
+        ? "rslidar"
+        : tfTree.canTransform("velodyne", FIXED_FRAME)
+        ? "velodyne"
+        : null;
+      if (tfSourceFrame) {
+        const mat = tfTree.getWorldMatrix(tfSourceFrame, FIXED_FRAME);
+        const pos = new THREE.Vector3();
+        const q = new THREE.Quaternion();
+        const sc = new THREE.Vector3();
+        mat.decompose(pos, q, sc);
+        recordBaseLinkPose({
+          x: pos.x,
+          y: pos.y,
+          z: pos.z,
+          qx: q.x,
+          qy: q.y,
+          qz: q.z,
+          qw: q.w,
+          yaw: quaternionToYaw(q.x, q.y, q.z, q.w),
+          source: `tf:${tfSourceFrame}`,
+        });
       }
 
       for (const entry of pcObjects.values()) {
@@ -796,6 +1010,111 @@ export function LocalizationNavView({
       navGoalTopic.advertise();
       navGoalPubRef.current = navGoalTopic;
 
+      const cancelTopic = new Topic({
+        ros,
+        name: "/move_base/cancel",
+        messageType: "actionlib_msgs/GoalID",
+      });
+      cancelTopic.advertise();
+      moveBaseCancelPubRef.current = cancelTopic;
+
+      makePlanClientRef.current = new Service<GetPlanRequest, GetPlanResponse>({
+        ros,
+        name: "/move_base/make_plan",
+        serviceType: "nav_msgs/GetPlan",
+      });
+      fallbackMakePlanClientRef.current = new Service<GetPlanRequest, GetPlanResponse>({
+        ros,
+        name: "/move_base/GlobalPlanner/make_plan",
+        serviceType: "nav_msgs/GetPlan",
+      });
+      clearCostmapsClientRef.current = new Service<Record<string, never>, unknown>({
+        ros,
+        name: "/move_base/clear_costmaps",
+        serviceType: "std_srvs/Empty",
+      });
+      globalPlannerReconfClientRef.current = new Service<DynamicReconfigureRequest, unknown>({
+        ros,
+        name: "/move_base/GlobalPlanner/set_parameters",
+        serviceType: "dynamic_reconfigure/Reconfigure",
+      });
+      plannerRestoredRef.current = false;
+
+      const plannerParamUpdatesSub = new Topic<DynamicReconfigureConfig>({
+        ros,
+        name: "/move_base/GlobalPlanner/parameter_updates",
+        messageType: "dynamic_reconfigure/Config",
+        queue_length: 1,
+      });
+      plannerParamUpdatesSub.subscribe((cfg) => {
+        if (plannerRestoredRef.current || !cfg) return;
+        const lethal = cfg.ints?.find((p) => p.name === "lethal_cost")?.value;
+        const neutral = cfg.ints?.find((p) => p.name === "neutral_cost")?.value;
+        if (lethal === 0 || neutral === 0) {
+          plannerRestoredRef.current = true;
+          const patched: DynamicReconfigureConfig = {
+            bools: (cfg.bools ?? []).map((p) =>
+              p.name === "use_grid_path" || p.name === "allow_unknown"
+                ? { ...p, value: true }
+                : p
+            ),
+            ints: (cfg.ints ?? []).map((p) =>
+              p.name === "lethal_cost"
+                ? { ...p, value: 253 }
+                : p.name === "neutral_cost"
+                ? { ...p, value: 50 }
+                : p
+            ),
+            strs: cfg.strs ?? [],
+            doubles: (cfg.doubles ?? []).map((p) =>
+              p.name === "cost_factor" && p.value <= 0
+                ? { ...p, value: 3.0 }
+                : p
+            ),
+            groups: cfg.groups ?? [],
+          };
+          globalPlannerReconfClientRef.current?.callService(
+            { config: patched },
+            () => {
+              onLogRef.current(
+                "info",
+                "Restored /move_base/GlobalPlanner defaults (lethal_cost=253, neutral_cost=50, cost_factor=3.0)."
+              );
+            },
+            () => {
+              plannerRestoredRef.current = false;
+            },
+            4
+          );
+        }
+      });
+      subscriptions.push(plannerParamUpdatesSub as unknown as Topic);
+
+      const globalPlanSub = new Topic<NavPathMessage>({
+        ros,
+        name: "/move_base/GlobalPlanner/plan",
+        messageType: "nav_msgs/Path",
+        queue_length: 1,
+      });
+      globalPlanSub.subscribe((msg) => {
+        const poses = msg.poses ?? [];
+        const pathFrame = normalizeFrameId(msg.header?.frame_id || FIXED_FRAME);
+        const out: Array<{ x: number; y: number; z: number }> = [];
+        for (const ps of poses) {
+          const pos = ps.pose?.position;
+          if (!pos) continue;
+          const poseFrame = normalizeFrameId(ps.header?.frame_id || pathFrame);
+          const mat = tfTree.getWorldMatrix(poseFrame, FIXED_FRAME);
+          tmpVec.set(pos.x, pos.y, pos.z).applyMatrix4(mat);
+          out.push({ x: tmpVec.x, y: tmpVec.y, z: tmpVec.z });
+        }
+        globalPlanRef.current = out;
+        setPlanPoseCount(out.length);
+        updateGlobalPlan3D(out);
+        draw2D();
+      });
+      subscriptions.push(globalPlanSub as unknown as Topic);
+
       let lastLaserScanAt = 0;
       let lastAlignedAt = 0;
       let lastScan2dRedrawAt = 0;
@@ -830,7 +1149,9 @@ export function LocalizationNavView({
         if (!p || !o) return;
 
         const frameId = normalizeFrameId(msg.header?.frame_id || FIXED_FRAME);
-        const frameMat = tfTree.getWorldMatrix(frameId, FIXED_FRAME);
+        const frameMat = tfTree.canTransform(frameId, FIXED_FRAME)
+          ? tfTree.getWorldMatrix(frameId, FIXED_FRAME)
+          : new THREE.Matrix4();
         const localMat = new THREE.Matrix4().compose(
           new THREE.Vector3(p.x, p.y, p.z),
           new THREE.Quaternion(o.x, o.y, o.z, o.w).normalize(),
@@ -842,8 +1163,7 @@ export function LocalizationNavView({
         const worldScale = new THREE.Vector3();
         worldMat.decompose(worldPos, worldQuat, worldScale);
 
-        lastOdomAt = performance.now();
-        recordPose({
+        recordOdomPose({
           x: worldPos.x,
           y: worldPos.y,
           z: worldPos.z,
@@ -1017,6 +1337,7 @@ export function LocalizationNavView({
         }
         octx.putImageData(img, 0, 0);
 
+        mapDataRef.current = msg.data;
         const orig = msg.info.origin;
         const ori = orig?.orientation ?? { x: 0, y: 0, z: 0, w: 1 };
         const nextInfo = {
@@ -1038,6 +1359,12 @@ export function LocalizationNavView({
       cancelAnimationFrame(animId);
       ro.disconnect();
       threeApiRef.current = null;
+      tfTreeRef.current = null;
+      makePlanClientRef.current = null;
+      fallbackMakePlanClientRef.current = null;
+      clearCostmapsClientRef.current = null;
+      globalPlannerReconfClientRef.current = null;
+      plannerRestoredRef.current = false;
       if (initialPosePubRef.current) {
         try {
           initialPosePubRef.current.unadvertise();
@@ -1053,6 +1380,14 @@ export function LocalizationNavView({
           // ignore
         }
         navGoalPubRef.current = null;
+      }
+      if (moveBaseCancelPubRef.current) {
+        try {
+          moveBaseCancelPubRef.current.unadvertise();
+        } catch {
+          // ignore
+        }
+        moveBaseCancelPubRef.current = null;
       }
       for (const topic of subscriptions) {
         try {
@@ -1082,6 +1417,357 @@ export function LocalizationNavView({
   useEffect(() => {
     draw2D();
   }, [show2dScan, draw2D]);
+
+  const snapToFreeCell = useCallback(
+    (wx: number, wy: number): { wx: number; wy: number; snapped: boolean } => {
+      const info = mapInfoRef.current;
+      const data = mapDataRef.current;
+      if (!info || !data || data.length < info.width * info.height) {
+        return { wx, wy, snapped: false };
+      }
+
+      const { px, py } = worldToMapPixel(wx, wy, info);
+      const cx = Math.round(px);
+      const cy = Math.round(info.height - 1 - py);
+
+      const getVal = (gx: number, gy: number): number => {
+        if (gx < 0 || gy < 0 || gx >= info.width || gy >= info.height) return -1;
+        return data[gy * info.width + gx];
+      };
+
+      const isClear = (gx: number, gy: number): boolean => {
+        if (getVal(gx, gy) !== 0) return false;
+        return (
+          getVal(gx + 1, gy) < 65 &&
+          getVal(gx - 1, gy) < 65 &&
+          getVal(gx, gy + 1) < 65 &&
+          getVal(gx, gy - 1) < 65
+        );
+      };
+
+      if (isClear(cx, cy)) {
+        return { wx, wy, snapped: false };
+      }
+
+      let bestClear: { gx: number; gy: number; distSq: number } | null = null;
+      let bestFree: { gx: number; gy: number; distSq: number } | null = null;
+      const maxR = 12;
+
+      for (let dy = -maxR; dy <= maxR; dy++) {
+        for (let dx = -maxR; dx <= maxR; dx++) {
+          const distSq = dx * dx + dy * dy;
+          if (distSq > maxR * maxR) continue;
+          const gx = cx + dx;
+          const gy = cy + dy;
+          if (getVal(gx, gy) !== 0) continue;
+          if (!bestFree || distSq < bestFree.distSq) {
+            bestFree = { gx, gy, distSq };
+          }
+          if (isClear(gx, gy) && (!bestClear || distSq < bestClear.distSq)) {
+            bestClear = { gx, gy, distSq };
+          }
+        }
+      }
+
+      const chosen = bestClear ?? bestFree;
+      if (!chosen) return { wx, wy, snapped: false };
+
+      const localX = (chosen.gx + 0.5) * info.resolution;
+      const localY = (chosen.gy + 0.5) * info.resolution;
+      const cos = Math.cos(info.originYaw);
+      const sin = Math.sin(info.originYaw);
+      return {
+        wx: info.originX + (localX * cos - localY * sin),
+        wy: info.originY + (localX * sin + localY * cos),
+        snapped: true,
+      };
+    },
+    [worldToMapPixel]
+  );
+
+  const clearMoveBaseCostmaps = useCallback(async (logOnCall = false): Promise<void> => {
+    const client = clearCostmapsClientRef.current;
+    if (!client) {
+      if (logOnCall) {
+        onLogRef.current("warn", "Rosbridge not connected; cannot clear costmaps.");
+      }
+      return;
+    }
+    await new Promise<void>((resolve) => {
+      client.callService(
+        {},
+        () => {
+          if (logOnCall) {
+            onLogRef.current("info", "Cleared /move_base costmaps.");
+          }
+          resolve();
+        },
+        () => resolve(),
+        3
+      );
+    });
+  }, []);
+
+  const cancelActiveMoveBaseGoal = useCallback(() => {
+    if (moveBaseCancelPubRef.current) {
+      moveBaseCancelPubRef.current.publish({
+        stamp: { secs: 0, nsecs: 0 },
+        id: "",
+      });
+    }
+  }, []);
+
+  const confirmPublishGoal = useCallback(
+    async (goal: { x: number; y: number; yaw: number }) => {
+      const qz = Math.sin(goal.yaw / 2);
+      const qw = Math.cos(goal.yaw / 2);
+      lastNavGoalRef.current = goal;
+      setPendingGoal(null);
+
+      await clearMoveBaseCostmaps();
+
+      if (navGoalPubRef.current) {
+        navGoalPubRef.current.publish({
+          header: { frame_id: FIXED_FRAME },
+          pose: {
+            position: { x: goal.x, y: goal.y, z: 0 },
+            orientation: { x: 0, y: 0, z: qz, w: qw },
+          },
+        });
+        onLogRef.current(
+          "action",
+          `Published 2D Nav Goal to /move_base_simple/goal: X=${goal.x.toFixed(2)}m, Y=${goal.y.toFixed(2)}m, Yaw=${((goal.yaw * 180) / Math.PI).toFixed(1)}°`
+        );
+      } else {
+        onLogRef.current(
+          "warn",
+          "Rosbridge not connected; cannot publish /move_base_simple/goal."
+        );
+      }
+      draw2D();
+    },
+    [clearMoveBaseCostmaps, draw2D]
+  );
+
+  const clearPlan = useCallback(() => {
+    cancelActiveMoveBaseGoal();
+    globalPlanRef.current = [];
+    lastNavGoalRef.current = null;
+    setPendingGoal(null);
+    setPlanPoseCount(0);
+    threeApiRef.current?.updateGlobalPlan3D([]);
+    draw2D();
+  }, [cancelActiveMoveBaseGoal, draw2D]);
+
+  const applyPlanResponse = useCallback(
+    (plan: NavPathMessage) => {
+      const poses = plan.poses ?? [];
+      const pathFrame = normalizeFrameId(plan.header?.frame_id || FIXED_FRAME);
+      const tree = tfTreeRef.current;
+      const tmp = new THREE.Vector3();
+      const out: Array<{ x: number; y: number; z: number }> = [];
+
+      for (const ps of poses) {
+        const pos = ps.pose?.position;
+        if (!pos) continue;
+        const poseFrame = normalizeFrameId(ps.header?.frame_id || pathFrame);
+        if (tree) {
+          tmp.set(pos.x, pos.y, pos.z).applyMatrix4(tree.getWorldMatrix(poseFrame, FIXED_FRAME));
+        } else {
+          tmp.set(pos.x, pos.y, pos.z);
+        }
+        out.push({ x: tmp.x, y: tmp.y, z: tmp.z });
+      }
+
+      globalPlanRef.current = out;
+      setPlanPoseCount(out.length);
+      threeApiRef.current?.updateGlobalPlan3D(out);
+      draw2D();
+      return out.length;
+    },
+    [draw2D]
+  );
+
+  const requestPlanForGoal = useCallback(
+    async (rawX: number, rawY: number, yaw: number) => {
+      cancelActiveMoveBaseGoal();
+      await clearMoveBaseCostmaps();
+
+      const snappedGoal = snapToFreeCell(rawX, rawY);
+      const goalX = snappedGoal.wx;
+      const goalY = snappedGoal.wy;
+      if (snappedGoal.snapped) {
+        lastNavGoalRef.current = { x: goalX, y: goalY, yaw };
+        onLogRef.current(
+          "info",
+          `Snapped goal to nearest free cell (${goalX.toFixed(2)}m, ${goalY.toFixed(2)}m) to avoid costmap inflation.`
+        );
+      }
+
+      let startPose = odomPoseRef.current ?? baseLinkPoseRef.current;
+      const tree = tfTreeRef.current;
+      if (tree && tree.canTransform("base_link", FIXED_FRAME)) {
+        const mat = tree.getWorldMatrix("base_link", FIXED_FRAME);
+        const pos = new THREE.Vector3();
+        const quat = new THREE.Quaternion();
+        const sc = new THREE.Vector3();
+        mat.decompose(pos, quat, sc);
+        startPose = {
+          x: pos.x,
+          y: pos.y,
+          z: pos.z,
+          qx: quat.x,
+          qy: quat.y,
+          qz: quat.z,
+          qw: quat.w,
+          yaw: quaternionToYaw(quat.x, quat.y, quat.z, quat.w),
+          source: "tf:base_link",
+        };
+      }
+
+      const rawStartX = startPose ? startPose.x : 0;
+      const rawStartY = startPose ? startPose.y : 0;
+      const snappedStart = snapToFreeCell(rawStartX, rawStartY);
+
+      const startYaw = startPose ? startPose.yaw : 0;
+      const startQz = Math.sin(startYaw / 2);
+      const startQw = Math.cos(startYaw / 2);
+      const goalQz = Math.sin(yaw / 2);
+      const goalQw = Math.cos(yaw / 2);
+
+      const goalMsg: NavPoseStamped = {
+        header: { frame_id: FIXED_FRAME },
+        pose: {
+          position: { x: goalX, y: goalY, z: 0 },
+          orientation: { x: 0, y: 0, z: goalQz, w: goalQw },
+        },
+      };
+
+      const autoStartReq: GetPlanRequest = {
+        start: {
+          header: { frame_id: "" },
+          pose: {
+            position: { x: 0, y: 0, z: 0 },
+            orientation: { x: 0, y: 0, z: 0, w: 1 },
+          },
+        },
+        goal: goalMsg,
+        tolerance: 0.5,
+      };
+
+      const explicitStartReq: GetPlanRequest = {
+        start: {
+          header: { frame_id: FIXED_FRAME },
+          pose: {
+            position: { x: snappedStart.wx, y: snappedStart.wy, z: 0 },
+            orientation: { x: 0, y: 0, z: startQz, w: startQw },
+          },
+        },
+        goal: goalMsg,
+        tolerance: 0.5,
+      };
+
+      const handleSuccess = (res: GetPlanResponse, serviceName: string) => {
+        const count = res?.plan ? applyPlanResponse(res.plan) : 0;
+        if (count > 0) {
+          onLogRef.current(
+            "info",
+            `Global plan generated via ${serviceName} (${count} waypoints) on /move_base/GlobalPlanner/plan.`
+          );
+          if (autoPublishGoalRef.current) {
+            void confirmPublishGoal({ x: goalX, y: goalY, yaw });
+            return;
+          }
+        } else {
+          onLogRef.current(
+            "warn",
+            `${serviceName} returned 0 waypoints; inspect /move_base/GlobalPlanner/plan or retry goal.`
+          );
+        }
+        setPendingGoal({ x: goalX, y: goalY, yaw, status: "ready" });
+      };
+
+      const primary = makePlanClientRef.current; // /move_base/make_plan
+      const fallback = fallbackMakePlanClientRef.current; // /move_base/GlobalPlanner/make_plan
+
+      if (!primary && !fallback) {
+        onLogRef.current(
+          "warn",
+          "Rosbridge not connected; cannot call /move_base/make_plan."
+        );
+        setPendingGoal({ x: goalX, y: goalY, yaw, status: "ready" });
+        return;
+      }
+
+      const callExplicitPrimary = () => {
+        if (!primary) {
+          setPendingGoal({ x: goalX, y: goalY, yaw, status: "ready" });
+          return;
+        }
+        primary.callService(
+          explicitStartReq,
+          (res) => handleSuccess(res, "/move_base/make_plan"),
+          (err) => {
+            onLogRef.current(
+              "warn",
+              `Plan service failed (/move_base/make_plan & /move_base/GlobalPlanner/make_plan): ${err}. Goal staged for manual publish.`
+            );
+            setPendingGoal({ x: goalX, y: goalY, yaw, status: "ready" });
+          },
+          15
+        );
+      };
+
+      const callGlobalPlannerFallback = () => {
+        if (!fallback) {
+          callExplicitPrimary();
+          return;
+        }
+        fallback.callService(
+          explicitStartReq,
+          (res) => {
+            const count = res?.plan?.poses?.length ?? 0;
+            if (count > 0) {
+              handleSuccess(res, "/move_base/GlobalPlanner/make_plan");
+            } else {
+              callExplicitPrimary();
+            }
+          },
+          () => {
+            callExplicitPrimary();
+          },
+          15
+        );
+      };
+
+      if (primary) {
+        primary.callService(
+          autoStartReq,
+          (res) => {
+            const count = res?.plan?.poses?.length ?? 0;
+            if (count > 0) {
+              handleSuccess(res, "/move_base/make_plan");
+            } else {
+              callGlobalPlannerFallback();
+            }
+          },
+          () => {
+            callGlobalPlannerFallback();
+          },
+          15
+        );
+      } else {
+        callGlobalPlannerFallback();
+      }
+    },
+    [
+      applyPlanResponse,
+      cancelActiveMoveBaseGoal,
+      clearMoveBaseCostmaps,
+      confirmPublishGoal,
+      snapToFreeCell,
+    ]
+  );
 
   const publish2DPose = useCallback(
     (mode: "pose_estimate" | "nav_goal", x: number, y: number, yaw: number) => {
@@ -1116,30 +1802,19 @@ export function LocalizationNavView({
             "Rosbridge not connected; cannot publish /initialpose."
           );
         }
+        draw2D();
       } else {
         lastNavGoalRef.current = { x, y, yaw };
-        if (navGoalPubRef.current) {
-          navGoalPubRef.current.publish({
-            header: { frame_id: FIXED_FRAME },
-            pose: {
-              position: { x, y, z: 0 },
-              orientation: { x: 0, y: 0, z: qz, w: qw },
-            },
-          });
-          onLogRef.current(
-            "action",
-            `Published 2D Nav Goal to /move_base_simple/goal: X=${x.toFixed(2)}m, Y=${y.toFixed(2)}m, Yaw=${((yaw * 180) / Math.PI).toFixed(1)}°`
-          );
-        } else {
-          onLogRef.current(
-            "warn",
-            "Rosbridge not connected; cannot publish /move_base_simple/goal."
-          );
-        }
+        setPendingGoal({ x, y, yaw, status: "planning" });
+        onLogRef.current(
+          "action",
+          `Planning path via /move_base/GlobalPlanner/plan for goal X=${x.toFixed(2)}m, Y=${y.toFixed(2)}m, Yaw=${((yaw * 180) / Math.PI).toFixed(1)}°...`
+        );
+        draw2D();
+        void requestPlanForGoal(x, y, yaw);
       }
-      draw2D();
     },
-    [draw2D]
+    [draw2D, requestPlanForGoal]
   );
 
   return (
@@ -1188,16 +1863,27 @@ export function LocalizationNavView({
           </button>
         </div>
 
-        <div className="flex items-center gap-2 font-mono text-[11px]">
-          {robotPose ? (
+        <div className="flex flex-wrap items-center gap-2 font-mono text-[11px]">
+          {baseLinkPose ? (
             <span className="rounded border border-cyan-500/40 bg-cyan-500/15 px-2.5 py-1 text-cyan-200">
-              Pose ({robotPose.source}): X={robotPose.x.toFixed(2)}m, Y=
-              {robotPose.y.toFixed(2)}m, Z={robotPose.z.toFixed(2)}m, Yaw=
-              {((robotPose.yaw * 180) / Math.PI).toFixed(1)}°
+              base_link: X={baseLinkPose.x.toFixed(2)}m, Y=
+              {baseLinkPose.y.toFixed(2)}m, Z={baseLinkPose.z.toFixed(2)}m, Yaw=
+              {((baseLinkPose.yaw * 180) / Math.PI).toFixed(1)}°
             </span>
           ) : (
             <span className="rounded border border-zinc-700 bg-zinc-950 px-2.5 py-1 text-zinc-400">
-              Waiting for robot pose (/odom or TF)...
+              base_link: waiting TF...
+            </span>
+          )}
+          {odomPose ? (
+            <span className="rounded border border-amber-500/40 bg-amber-500/15 px-2.5 py-1 text-amber-200">
+              odom: X={odomPose.x.toFixed(2)}m, Y={odomPose.y.toFixed(2)}m, Z=
+              {odomPose.z.toFixed(2)}m, Yaw=
+              {((odomPose.yaw * 180) / Math.PI).toFixed(1)}°
+            </span>
+          ) : (
+            <span className="rounded border border-zinc-700 bg-zinc-950 px-2.5 py-1 text-zinc-400">
+              odom: waiting /odom...
             </span>
           )}
         </div>
@@ -1282,6 +1968,7 @@ export function LocalizationNavView({
                 onChange={(e) => {
                   offscreenMapRef.current = null;
                   mapInfoRef.current = null;
+                  mapDataRef.current = null;
                   setMapInfo(null);
                   setGridmapTopic(e.target.value);
                 }}
@@ -1333,7 +2020,7 @@ export function LocalizationNavView({
                 onClick={() =>
                   setTool2dMode((m) => (m === "nav_goal" ? "pan" : "nav_goal"))
                 }
-                title="Click and drag on the 2D map to publish /move_base_simple/goal"
+                title="Click and drag on the 2D map to compute /move_base/GlobalPlanner/plan before publishing goal"
                 className={`rounded border px-2 py-0.5 text-[11px] font-medium transition disabled:opacity-40 ${
                   tool2dMode === "nav_goal"
                     ? "border-purple-400 bg-purple-500/20 text-purple-200"
@@ -1342,9 +2029,50 @@ export function LocalizationNavView({
               >
                 2D Nav Goal
               </button>
+              <label
+                className="flex cursor-pointer items-center gap-1 text-[11px] text-zinc-300"
+                title="Automatically publish /move_base_simple/goal once global plan succeeds"
+              >
+                <input
+                  type="checkbox"
+                  checked={autoPublishGoal}
+                  onChange={(e) => setAutoPublishGoal(e.target.checked)}
+                  className="accent-sky-500"
+                />
+                Auto-publish
+              </label>
+              {pendingGoal && (
+                <button
+                  type="button"
+                  disabled={pendingGoal.status === "planning"}
+                  onClick={() => void confirmPublishGoal(pendingGoal)}
+                  className="rounded border border-emerald-400 bg-emerald-600 px-2.5 py-0.5 text-[11px] font-semibold text-white hover:bg-emerald-500 disabled:opacity-50"
+                >
+                  {pendingGoal.status === "planning"
+                    ? "Planning..."
+                    : "Publish Goal"}
+                </button>
+              )}
+              {(planPoseCount > 0 || pendingGoal) && (
+                <button
+                  type="button"
+                  onClick={clearPlan}
+                  className="rounded border border-zinc-700 bg-zinc-800 px-2 py-0.5 text-[11px] text-zinc-300 hover:bg-zinc-700"
+                >
+                  Clear Plan
+                </button>
+              )}
               <button
                 type="button"
-                disabled={!robotPose || !mapInfo}
+                onClick={() => void clearMoveBaseCostmaps(true)}
+                title="Call /move_base/clear_costmaps to clear stale lethal obstacle cells"
+                className="rounded border border-zinc-700 bg-zinc-800 px-2 py-0.5 text-[11px] text-zinc-200 hover:bg-zinc-700"
+              >
+                Clear Costmaps
+              </button>
+              <button
+                type="button"
+                disabled={(!baseLinkPose && !odomPose) || !mapInfo}
                 onClick={center2DOnRobot}
                 className="rounded border border-zinc-700 bg-zinc-800 px-2 py-0.5 text-[11px] hover:bg-zinc-700 disabled:opacity-40"
               >
@@ -1476,15 +2204,24 @@ export function LocalizationNavView({
             </span>
             <span className="flex items-center gap-1">
               <span className="inline-block h-2 w-2 rounded-full bg-emerald-400" />
-              Robot Pose
+              base_link (TF)
             </span>
             <span className="flex items-center gap-1">
               <span className="inline-block h-2 w-2 rounded-full bg-amber-400" />
+              odom (/odom)
+            </span>
+            <span className="flex items-center gap-1">
+              <span className="inline-block h-2 w-2 rounded-full bg-yellow-500" />
               /initialpose
             </span>
             <span className="flex items-center gap-1">
               <span className="inline-block h-2 w-2 rounded-full bg-purple-400" />
               /move_base_simple/goal
+            </span>
+            <span className="flex items-center gap-1">
+              <span className="inline-block h-0.5 w-3 bg-sky-400" />
+              /move_base/GlobalPlanner/plan
+              {planPoseCount > 0 ? ` (${planPoseCount} pts)` : ""}
             </span>
           </div>
         </div>

@@ -1,6 +1,7 @@
 "use client";
 
-import { useCallback, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
+import { Ros, Topic } from "roslib";
 import { Gridmap2DPanel } from "@/components/Gridmap2DPanel";
 import { LocalizationNavView } from "@/components/LocalizationNavView";
 import { SavedMapsView } from "@/components/SavedMapsView";
@@ -72,6 +73,9 @@ export function MainInterface({
   const [rosStatus, setRosStatus] = useState<
     "connecting" | "connected" | "disconnected" | "error"
   >("connecting");
+  const [lidarStatus, setLidarStatus] = useState<
+    "unknown" | "alive" | "offline"
+  >("unknown");
   const [displayState, setDisplayState] = useState<DisplayState>(
     createDefaultDisplayState
   );
@@ -108,6 +112,81 @@ export function MainInterface({
       },
     ]);
   }, []);
+
+  useEffect(() => {
+    const ros = new Ros({ url: settings.rosbridgeUrl });
+    let topic: Topic<{ data: boolean }> | null = null;
+    let staleTimer: ReturnType<typeof setTimeout> | null = null;
+    let lastStatus: "unknown" | "alive" | "offline" = "unknown";
+
+    const updateStatus = (next: "unknown" | "alive" | "offline", reason?: string) => {
+      if (next !== lastStatus) {
+        lastStatus = next;
+        setLidarStatus(next);
+        if (next === "alive") {
+          appendLog("info", "LiDAR sensor status (/sensor_status/lidar_isalive): ALIVE.");
+        } else if (next === "offline") {
+          appendLog(
+            "warn",
+            `LiDAR sensor status (/sensor_status/lidar_isalive): OFFLINE${reason ? ` (${reason})` : ""}.`
+          );
+        }
+      }
+    };
+
+    const resetStaleTimer = () => {
+      if (staleTimer) clearTimeout(staleTimer);
+      staleTimer = setTimeout(() => {
+        updateStatus("offline", "no message for 5s");
+      }, 5000);
+    };
+
+    ros.on("connection", () => {
+      topic = new Topic<{ data: boolean }>({
+        ros,
+        name: "/sensor_status/lidar_isalive",
+        messageType: "std_msgs/Bool",
+        queue_length: 1,
+      });
+
+      topic.subscribe((msg) => {
+        const alive = Boolean(msg?.data);
+        if (alive) {
+          updateStatus("alive");
+          resetStaleTimer();
+        } else {
+          if (staleTimer) clearTimeout(staleTimer);
+          updateStatus("offline", "reported false");
+        }
+      });
+    });
+
+    ros.on("close", () => {
+      if (staleTimer) clearTimeout(staleTimer);
+      updateStatus("unknown");
+    });
+
+    ros.on("error", () => {
+      if (staleTimer) clearTimeout(staleTimer);
+      updateStatus("unknown");
+    });
+
+    return () => {
+      if (staleTimer) clearTimeout(staleTimer);
+      if (topic) {
+        try {
+          topic.unsubscribe();
+        } catch {
+          // ignore
+        }
+      }
+      try {
+        ros.close();
+      } catch {
+        // ignore
+      }
+    };
+  }, [settings.rosbridgeUrl, appendLog]);
 
   const runSshAction = async (
     actionId: SlamActionId,
@@ -200,6 +279,20 @@ export function MainInterface({
       ? "bg-amber-500/20 text-amber-300 border-amber-500/40"
       : "bg-rose-500/20 text-rose-300 border-rose-500/40";
 
+  const lidarBadgeColor =
+    lidarStatus === "alive"
+      ? "bg-emerald-500/20 text-emerald-300 border-emerald-500/40"
+      : lidarStatus === "offline"
+      ? "bg-rose-500/20 text-rose-300 border-rose-500/40"
+      : "bg-zinc-800 text-zinc-300 border-zinc-700";
+
+  const lidarLabel =
+    lidarStatus === "alive"
+      ? "LiDAR: Alive"
+      : lidarStatus === "offline"
+      ? "LiDAR: Offline"
+      : "LiDAR: Waiting";
+
   return (
     <div className="flex h-screen flex-col overflow-hidden bg-zinc-950 text-zinc-100">
       {/* Top Control Bar */}
@@ -263,6 +356,21 @@ export function MainInterface({
             className={`rounded-full border px-2.5 py-0.5 text-[11px] font-medium ${rosBadgeColor}`}
           >
             ROS: {rosStatus}
+          </span>
+          <span
+            title="LiDAR health monitor (/sensor_status/lidar_isalive, std_msgs/Bool)"
+            className={`flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11px] font-medium ${lidarBadgeColor}`}
+          >
+            <span
+              className={`inline-block h-2 w-2 rounded-full ${
+                lidarStatus === "alive"
+                  ? "animate-pulse bg-emerald-400"
+                  : lidarStatus === "offline"
+                  ? "bg-rose-400"
+                  : "bg-zinc-500"
+              }`}
+            />
+            {lidarLabel}
           </span>
           <span className="hidden rounded-full border border-sky-500/30 bg-sky-500/15 px-2.5 py-0.5 font-mono text-[11px] text-sky-300 xl:inline-block">
             SSH: {session.username}@{settings.sshHost}:{settings.sshPort}
