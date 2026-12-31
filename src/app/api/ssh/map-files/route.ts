@@ -1,25 +1,14 @@
 import path from "node:path";
 import { NextResponse } from "next/server";
-import { Client } from "ssh2";
-import { DEFAULT_MAP_SAVE_PATH } from "@/lib/rvizConfig";
-
-interface MapFilesRequest {
-  host?: unknown;
-  port?: unknown;
-  username?: unknown;
-  password?: unknown;
-  mapSavePath?: unknown;
-  mode?: unknown;
-  fileName?: unknown;
-}
-
-export interface RemoteMapFileEntry {
-  name: string;
-  size: number;
-  mtime: number;
-}
+import { DEFAULT_MAP_SAVE_PATH, type RemoteMapFileEntry } from "@/lib/rvizConfig";
+import {
+  parseJsonPostRequest,
+  parseSshCredentials,
+  withSshClient,
+} from "@/lib/ssh";
 
 const ALLOWED_EXT = /\.(pgm|pcd|yaml)$/i;
+const MAX_MAP_FILE_BYTES = 100 * 1024 * 1024; // 100 MB
 
 function normalizeMapSavePath(raw: unknown): string | null {
   if (raw === undefined || raw === null) return DEFAULT_MAP_SAVE_PATH;
@@ -43,37 +32,23 @@ function validateFileName(raw: unknown): string | null {
   return trimmed;
 }
 
+// ponytail: dev-mode allows arbitrary mapSavePath directories; restrict to canonicalized map root before production.
 export async function POST(request: Request) {
-  let body: MapFilesRequest;
-  try {
-    body = (await request.json()) as MapFilesRequest;
-  } catch {
-    return NextResponse.json(
-      { ok: false, error: "Invalid JSON payload" },
-      { status: 400 }
-    );
-  }
+  const parsed = await parseJsonPostRequest(request);
+  if (!parsed.ok) return parsed.response;
+  const { body } = parsed;
 
-  const host = typeof body.host === "string" ? body.host.trim() : "";
-  const port =
-    typeof body.port === "number" ? body.port : Number(body.port) || 22;
-  const username = typeof body.username === "string" ? body.username.trim() : "";
-  const password = typeof body.password === "string" ? body.password : "";
+  const creds = parseSshCredentials(body);
   const mapSavePath = normalizeMapSavePath(body.mapSavePath);
   const mode = body.mode === "list" || body.mode === "read" ? body.mode : null;
 
-  if (
-    !host ||
-    !username ||
-    !password ||
-    !mapSavePath ||
-    !mode ||
-    !Number.isInteger(port) ||
-    port < 1 ||
-    port > 65535
-  ) {
+  if (!creds || !mapSavePath || !mode) {
     return NextResponse.json(
-      { ok: false, error: "Valid host, port, username, password, mapSavePath, and mode are required." },
+      {
+        ok: false,
+        error:
+          "Valid host, port, username, password, mapSavePath, and mode are required.",
+      },
       { status: 400 }
     );
   }
@@ -86,94 +61,75 @@ export async function POST(request: Request) {
     );
   }
 
-  return await new Promise<Response>((resolve) => {
-    const conn = new Client();
-    let settled = false;
-
-    const closeConn = () => {
-      try {
-        conn.end();
-      } catch {
-        conn.destroy();
+  return await withSshClient(creds, (conn, { finish, stream, fail, closeConn }) => {
+    conn.sftp((sftpErr, sftp) => {
+      if (sftpErr) {
+        fail(502, sftpErr.message || "Failed to initialize SFTP.");
+        return;
       }
-    };
 
-    const fail = (status: number, error: string) => {
-      if (settled) return;
-      settled = true;
-      conn.removeAllListeners();
-      closeConn();
-      resolve(NextResponse.json({ ok: false, error }, { status }));
-    };
-
-    conn.on("ready", () => {
-      conn.sftp((sftpErr, sftp) => {
-        if (sftpErr) {
-          fail(502, sftpErr.message || "Failed to initialize SFTP.");
-          return;
-        }
-
-        if (mode === "list") {
-          sftp.readdir(mapSavePath, (dirErr, list) => {
-            if (dirErr) {
-              const code = (dirErr as Error & { code?: number }).code;
-              if (code === 2) {
-                if (settled) return;
-                settled = true;
-                closeConn();
-                resolve(
-                  NextResponse.json({
-                    ok: true,
-                    path: mapSavePath,
-                    notFound: true,
-                    files: [],
-                  })
-                );
-                return;
-              }
-              fail(502, dirErr.message || "Failed to list map directory.");
+      if (mode === "list") {
+        sftp.readdir(mapSavePath, (dirErr, list) => {
+          if (dirErr) {
+            const code = (dirErr as Error & { code?: number }).code;
+            if (code === 2) {
+              finish(
+                NextResponse.json({
+                  ok: true,
+                  path: mapSavePath,
+                  notFound: true,
+                  files: [],
+                })
+              );
               return;
             }
+            fail(502, dirErr.message || "Failed to list map directory.");
+            return;
+          }
 
-            const files: RemoteMapFileEntry[] = list
-              .filter((item) => ALLOWED_EXT.test(item.filename))
-              .map((item) => ({
-                name: item.filename,
-                size: item.attrs?.size ?? 0,
-                mtime: item.attrs?.mtime ?? 0,
-              }))
-              .sort((a, b) => a.name.localeCompare(b.name));
+          const files: RemoteMapFileEntry[] = list
+            .filter((item) => ALLOWED_EXT.test(item.filename))
+            .map((item) => ({
+              name: item.filename,
+              size: item.attrs?.size ?? 0,
+              mtime: item.attrs?.mtime ?? 0,
+            }))
+            .sort((a, b) => a.name.localeCompare(b.name));
 
-            if (settled) return;
-            settled = true;
-            closeConn();
-            resolve(
-              NextResponse.json({
-                ok: true,
-                path: mapSavePath,
-                notFound: false,
-                files,
-              })
-            );
-          });
+          finish(
+            NextResponse.json({
+              ok: true,
+              path: mapSavePath,
+              notFound: false,
+              files,
+            })
+          );
+        });
+        return;
+      }
+
+      const remoteFilePath = path.posix.join(mapSavePath, fileName!);
+      sftp.stat(remoteFilePath, (statErr, stats) => {
+        if (statErr) {
+          fail(404, `Could not stat ${fileName}`);
+          return;
+        }
+        if (!stats.isFile()) {
+          fail(400, "Requested path is not a regular file.");
+          return;
+        }
+        if (stats.size > MAX_MAP_FILE_BYTES) {
+          fail(413, `File exceeds maximum size (${MAX_MAP_FILE_BYTES} bytes).`);
           return;
         }
 
-        const remoteFilePath = path.posix.join(mapSavePath, fileName!);
         const readStream = sftp.createReadStream(remoteFilePath);
 
-        readStream.once("error", (readErr: Error) => {
-          fail(404, readErr.message || `Could not read ${fileName}`);
+        readStream.once("error", () => {
+          fail(404, `Could not read ${fileName}`);
         });
 
         readStream.once("open", () => {
-          if (settled) {
-            readStream.destroy();
-            closeConn();
-            return;
-          }
-          settled = true;
-
           const bodyStream = new ReadableStream<Uint8Array>({
             start(controller) {
               let closed = false;
@@ -217,7 +173,7 @@ export async function POST(request: Request) {
             },
           });
 
-          resolve(
+          stream(
             new Response(bodyStream, {
               status: 200,
               headers: {
@@ -228,28 +184,6 @@ export async function POST(request: Request) {
           );
         });
       });
-    });
-
-    conn.on("error", (err: Error & { level?: string }) => {
-      const isAuthError =
-        err.level === "client-authentication" ||
-        err.message.toLowerCase().includes("authentication");
-      fail(
-        isAuthError ? 401 : 502,
-        err.message || "SSH connection failed"
-      );
-    });
-
-    conn.on("close", () => {
-      fail(502, "SSH connection closed unexpectedly.");
-    });
-
-    conn.connect({
-      host,
-      port,
-      username,
-      password,
-      readyTimeout: 8000,
     });
   });
 }

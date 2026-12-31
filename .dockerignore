@@ -4,3 +4,8 @@ node_modules
 .env
 .env.*
 !.env.example
+graphify-out
+.agents
+.mcp.json
+README.md
+AGENTS.md

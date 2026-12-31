@@ -1,7 +1,7 @@
 "use client";
 
 import { useState } from "react";
-import type { AppSettings } from "@/lib/rvizConfig";
+import { normalizeSshHost, type AppSettings } from "@/lib/rvizConfig";
 
 interface SettingsModalProps {
   open: boolean;
@@ -30,13 +30,28 @@ export function SettingsModal({
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     const parsedPort = Number(sshPort);
-    if (!rosbridgeUrl.trim() || !sshHost.trim() || !Number.isInteger(parsedPort) || parsedPort < 1 || parsedPort > 65535) {
-      setError("Provide a valid rosbridge WebSocket URL, SSH host, and port (1–65535).");
+    const normalizedHost = normalizeSshHost(sshHost);
+    let validWsUrl = false;
+    try {
+      const u = new URL(rosbridgeUrl.trim());
+      validWsUrl = u.protocol === "ws:" || u.protocol === "wss:";
+    } catch {
+      validWsUrl = false;
+    }
+    if (
+      !validWsUrl ||
+      !normalizedHost ||
+      /[\s[\]]/.test(normalizedHost) ||
+      !Number.isInteger(parsedPort) ||
+      parsedPort < 1 ||
+      parsedPort > 65535
+    ) {
+      setError("Provide a valid ws:// or wss:// rosbridge URL, SSH host, and port (1–65535).");
       return;
     }
     onSave({
       rosbridgeUrl: rosbridgeUrl.trim(),
-      sshHost: sshHost.trim(),
+      sshHost: normalizedHost,
       sshPort: parsedPort,
     });
     onClose();
@@ -81,7 +96,7 @@ export function SettingsModal({
           <div className="grid grid-cols-3 gap-3">
             <div className="col-span-2">
               <label className="mb-1 block text-xs font-medium uppercase tracking-wide text-zinc-400">
-                SSH Host (Ubuntu 20)
+                SSH Host (IPv4 / IPv6 / Hostname)
               </label>
               <input
                 type="text"

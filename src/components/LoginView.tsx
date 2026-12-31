@@ -1,7 +1,11 @@
 "use client";
 
 import { useState } from "react";
-import type { AppSettings, SessionCredentials } from "@/lib/rvizConfig";
+import {
+  formatHostPort,
+  type AppSettings,
+  type SessionCredentials,
+} from "@/lib/rvizConfig";
 
 interface LoginViewProps {
   settings: AppSettings;
@@ -82,7 +86,7 @@ export function LoginView({
           <div className="flex justify-between gap-2">
             <span>SSH Target:</span>
             <span className="truncate text-zinc-200">
-              {configLoaded ? `${settings.sshHost}:${settings.sshPort}` : "Loading..."}
+              {configLoaded ? formatHostPort(settings.sshHost, settings.sshPort) : "Loading..."}
             </span>
           </div>
           <div className="mt-1 flex justify-between gap-2">

@@ -14,3 +14,13 @@ services:
       - PORT=${PORT:-3000}
     extra_hosts:
       - "host.docker.internal:host-gateway"
+    init: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 256
+
+networks:
+  default:
+    enable_ipv6: true

@@ -4,6 +4,24 @@ export interface AppSettings {
   sshPort: number;
 }
 
+export function normalizeSshHost(raw: string): string {
+  let host = raw.trim();
+  if (host.startsWith("[") && host.endsWith("]")) {
+    host = host.slice(1, -1).trim();
+  }
+  if (host.includes(":") && host.includes("%25")) {
+    host = host.replace(/%25([^%]+)$/, "%$1");
+  }
+  return host;
+}
+
+export function formatHostPort(host: string, port: number): string {
+  const normalized = normalizeSshHost(host);
+  return normalized.includes(":")
+    ? `[${normalized}]:${port}`
+    : `${normalized}:${port}`;
+}
+
 export interface SessionCredentials {
   username: string;
   password: string;
@@ -18,9 +36,28 @@ export interface PointCloudTopicConfig {
   autocompute: boolean;
   min: number;
   max: number;
-  sizeM: number;
   sizePx: number;
   queueSize: number;
+}
+
+export interface RemoteMapFileEntry {
+  name: string;
+  size: number;
+  mtime: number;
+}
+
+export interface OccupancyGridMessage {
+  header?: { frame_id?: string };
+  info: {
+    resolution: number;
+    width: number;
+    height: number;
+    origin?: {
+      position?: { x: number; y: number; z: number };
+      orientation?: { x: number; y: number; z: number; w: number };
+    };
+  };
+  data: number[];
 }
 
 export interface LogEntry {
@@ -79,8 +116,6 @@ export const TF_FRAMES = [
   "keyframe",
 ] as const;
 
-export type TfFrameName = (typeof TF_FRAMES)[number];
-
 export const POINTCLOUD_TOPICS: PointCloudTopicConfig[] = [
   {
     topic: "/velodyne_points",
@@ -90,7 +125,6 @@ export const POINTCLOUD_TOPICS: PointCloudTopicConfig[] = [
     autocompute: true,
     min: 0,
     max: 251,
-    sizeM: 0.01,
     sizePx: 3,
     queueSize: 10,
   },
@@ -103,7 +137,6 @@ export const POINTCLOUD_TOPICS: PointCloudTopicConfig[] = [
     autocompute: true,
     min: 1,
     max: 104,
-    sizeM: 0.15,
     sizePx: 3,
     queueSize: 10,
   },
@@ -115,7 +148,6 @@ export const POINTCLOUD_TOPICS: PointCloudTopicConfig[] = [
     autocompute: false,
     min: -1,
     max: 2,
-    sizeM: 0.1,
     sizePx: 3,
     queueSize: 1,
   },
@@ -127,7 +159,6 @@ export const POINTCLOUD_TOPICS: PointCloudTopicConfig[] = [
     autocompute: true,
     min: 0,
     max: 251,
-    sizeM: 0.01,
     sizePx: 3,
     queueSize: 10,
   },
@@ -142,7 +173,6 @@ export const LOCALIZATION_POINTCLOUD_TOPICS: PointCloudTopicConfig[] = [
     autocompute: true,
     min: -1,
     max: 3,
-    sizeM: 0.1,
     sizePx: 3,
     queueSize: 1,
   },
@@ -154,7 +184,6 @@ export const LOCALIZATION_POINTCLOUD_TOPICS: PointCloudTopicConfig[] = [
     autocompute: true,
     min: -1,
     max: 3,
-    sizeM: 0.05,
     sizePx: 4,
     queueSize: 5,
   },
@@ -166,7 +195,6 @@ export const LOCALIZATION_POINTCLOUD_TOPICS: PointCloudTopicConfig[] = [
     autocompute: true,
     min: 0,
     max: 251,
-    sizeM: 0.01,
     sizePx: 2,
     queueSize: 5,
   },
@@ -180,8 +208,6 @@ export const MARKER_NAMESPACES = [
   "loop_close_radius",
   "nodes",
 ] as const;
-
-export type MarkerNamespace = (typeof MARKER_NAMESPACES)[number];
 
 export interface DisplayState {
   grid: boolean;

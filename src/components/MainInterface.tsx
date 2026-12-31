@@ -18,6 +18,7 @@ import {
   POINTCLOUD_TOPICS,
   TF_FRAMES,
   createDefaultDisplayState,
+  formatHostPort,
   type AppSettings,
   type DisplayState,
   type LogEntry,
@@ -70,6 +71,7 @@ export function MainInterface({
   >("live");
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [consoleOpen, setConsoleOpen] = useState(true);
+  const [ros, setRos] = useState<Ros | null>(null);
   const [rosStatus, setRosStatus] = useState<
     "connecting" | "connected" | "disconnected" | "error"
   >("connecting");
@@ -97,7 +99,7 @@ export function MainInterface({
       id: "init-1",
       timestamp: new Date().toLocaleTimeString(),
       level: "info",
-      message: `Authenticated SSH session for ${session.username}@${settings.sshHost}:${settings.sshPort} (Ubuntu 20 target).`,
+      message: `Authenticated SSH session for ${session.username}@${formatHostPort(settings.sshHost, settings.sshPort)} (Ubuntu 20 target).`,
     },
   ]);
 
@@ -114,74 +116,90 @@ export function MainInterface({
   }, []);
 
   useEffect(() => {
-    const ros = new Ros({ url: settings.rosbridgeUrl });
-    let topic: Topic<{ data: boolean }> | null = null;
+    let disposed = false;
+    const client = new Ros({ url: settings.rosbridgeUrl });
+    let lidarTopic: Topic<{ data: boolean }> | null = null;
     let staleTimer: ReturnType<typeof setTimeout> | null = null;
     let lastStatus: "unknown" | "alive" | "offline" = "unknown";
 
-    const updateStatus = (next: "unknown" | "alive" | "offline", reason?: string) => {
-      if (next !== lastStatus) {
-        lastStatus = next;
-        setLidarStatus(next);
-        if (next === "alive") {
-          appendLog("info", "LiDAR sensor status (/sensor_status/lidar_isalive): ALIVE.");
-        } else if (next === "offline") {
-          appendLog(
-            "warn",
-            `LiDAR sensor status (/sensor_status/lidar_isalive): OFFLINE${reason ? ` (${reason})` : ""}.`
-          );
-        }
+    const updateLidarStatus = (
+      next: "unknown" | "alive" | "offline",
+      reason?: string
+    ) => {
+      if (disposed || next === lastStatus) return;
+      lastStatus = next;
+      setLidarStatus(next);
+      if (next === "alive") {
+        appendLog("info", "LiDAR sensor status (/sensor_status/lidar_isalive): ALIVE.");
+      } else if (next === "offline") {
+        appendLog(
+          "warn",
+          `LiDAR sensor status (/sensor_status/lidar_isalive): OFFLINE${reason ? ` (${reason})` : ""}.`
+        );
       }
     };
 
     const resetStaleTimer = () => {
       if (staleTimer) clearTimeout(staleTimer);
       staleTimer = setTimeout(() => {
-        updateStatus("offline", "no message for 5s");
+        updateLidarStatus("offline", "no message for 5s");
       }, 5000);
     };
 
-    ros.on("connection", () => {
-      topic = new Topic<{ data: boolean }>({
-        ros,
+    client.on("connection", () => {
+      if (disposed) return;
+      setRos(client);
+      setRosStatus("connected");
+      appendLog("info", `Connected to rosbridge (${settings.rosbridgeUrl}).`);
+
+      lidarTopic = new Topic<{ data: boolean }>({
+        ros: client,
         name: "/sensor_status/lidar_isalive",
         messageType: "std_msgs/Bool",
         queue_length: 1,
       });
 
-      topic.subscribe((msg) => {
+      lidarTopic.subscribe((msg) => {
         const alive = Boolean(msg?.data);
         if (alive) {
-          updateStatus("alive");
+          updateLidarStatus("alive");
           resetStaleTimer();
         } else {
           if (staleTimer) clearTimeout(staleTimer);
-          updateStatus("offline", "reported false");
+          updateLidarStatus("offline", "reported false");
         }
       });
     });
 
-    ros.on("close", () => {
+    client.on("close", () => {
       if (staleTimer) clearTimeout(staleTimer);
-      updateStatus("unknown");
+      if (disposed) return;
+      setRos(null);
+      setRosStatus("disconnected");
+      appendLog("warn", "Disconnected from rosbridge.");
+      updateLidarStatus("unknown");
     });
 
-    ros.on("error", () => {
+    client.on("error", () => {
       if (staleTimer) clearTimeout(staleTimer);
-      updateStatus("unknown");
+      if (disposed) return;
+      setRosStatus("error");
+      appendLog("error", `Rosbridge connection error (${settings.rosbridgeUrl}).`);
+      updateLidarStatus("unknown");
     });
 
     return () => {
+      disposed = true;
       if (staleTimer) clearTimeout(staleTimer);
-      if (topic) {
+      if (lidarTopic) {
         try {
-          topic.unsubscribe();
+          lidarTopic.unsubscribe();
         } catch {
           // ignore
         }
       }
       try {
-        ros.close();
+        client.close();
       } catch {
         // ignore
       }
@@ -195,7 +213,7 @@ export function MainInterface({
   ) => {
     setConsoleOpen(true);
     setRunningActions((prev) => ({ ...prev, [actionId]: true }));
-    appendLog("action", `[${label}] Running over SSH (${settings.sshHost}:${settings.sshPort})...`);
+    appendLog("action", `[${label}] Running over SSH (${formatHostPort(settings.sshHost, settings.sshPort)})...`);
 
     try {
       const res = await fetch("/api/ssh/exec", {
@@ -373,7 +391,7 @@ export function MainInterface({
             {lidarLabel}
           </span>
           <span className="hidden rounded-full border border-sky-500/30 bg-sky-500/15 px-2.5 py-0.5 font-mono text-[11px] text-sky-300 xl:inline-block">
-            SSH: {session.username}@{settings.sshHost}:{settings.sshPort}
+            SSH: {session.username}@{formatHostPort(settings.sshHost, settings.sshPort)}
           </span>
         </div>
 
@@ -736,12 +754,11 @@ export function MainInterface({
               }`}
             >
               <SlamViewer
-                rosbridgeUrl={settings.rosbridgeUrl}
+                ros={ros}
                 displayState={displayState}
                 resetCameraSeq={resetCameraSeq}
                 potreeLoadRequest={potreeLoadRequest}
                 potreeVisibility={potreeVisibility}
-                onRosStatusChange={setRosStatus}
                 onPointCountsChange={setPointCounts}
                 onPotreeLoaded={handlePotreeLoaded}
                 onLog={appendLog}
@@ -749,10 +766,7 @@ export function MainInterface({
             </div>
             {displayState.gridmap2d && (
               <div className="min-h-0 lg:col-span-1">
-                <Gridmap2DPanel
-                  rosbridgeUrl={settings.rosbridgeUrl}
-                  onLog={appendLog}
-                />
+                <Gridmap2DPanel ros={ros} />
               </div>
             )}
           </div>
@@ -771,7 +785,9 @@ export function MainInterface({
           {activeView === "localization" && (
             <div className="min-h-0 flex-1">
               <LocalizationNavView
-                rosbridgeUrl={settings.rosbridgeUrl}
+                ros={ros}
+                session={session}
+                settings={settings}
                 navRunning={Boolean(runningActions["start-nav"])}
                 onRunNavAction={(actionId, label, navLogDir, navScriptPath) =>
                   void runSshAction(actionId, label, {

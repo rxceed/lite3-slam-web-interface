@@ -31,14 +31,28 @@ function decodeBytes(data: string | number[] | Uint8Array): Uint8Array {
   if (data instanceof Uint8Array) return data;
   if (Array.isArray(data)) return Uint8Array.from(data);
   if (typeof data === "string") {
-    const binary = atob(data);
-    const bytes = new Uint8Array(binary.length);
-    for (let i = 0; i < binary.length; i++) {
-      bytes[i] = binary.charCodeAt(i);
-    }
-    return bytes;
+    return Uint8Array.from(atob(data), (c) => c.charCodeAt(0));
   }
   return new Uint8Array(0);
+}
+
+function fieldByteSize(datatype: number): number {
+  switch (datatype) {
+    case 1:
+    case 2:
+      return 1;
+    case 3:
+    case 4:
+      return 2;
+    case 5:
+    case 6:
+    case 7:
+      return 4;
+    case 8:
+      return 8;
+    default:
+      return 0;
+  }
 }
 
 function readScalar(
@@ -96,7 +110,17 @@ export function parsePointCloud2(
   msg: RosPointCloud2Message,
   config: PointCloudTopicConfig
 ): ParsedPointCloud {
-  if (!msg || !msg.fields || !msg.point_step || !msg.data) {
+  if (
+    !msg ||
+    !msg.fields ||
+    !Number.isInteger(msg.point_step) ||
+    msg.point_step <= 0 ||
+    !Number.isInteger(msg.width) ||
+    msg.width <= 0 ||
+    !Number.isInteger(msg.height) ||
+    msg.height < 0 ||
+    !msg.data
+  ) {
     return { positions: new Float32Array(0), colors: new Float32Array(0), count: 0 };
   }
 
@@ -108,7 +132,17 @@ export function parsePointCloud2(
   const xField = fieldMap.get("x");
   const yField = fieldMap.get("y");
   const zField = fieldMap.get("z");
-  if (!xField || !yField || !zField) {
+  if (
+    !xField ||
+    !yField ||
+    !zField ||
+    xField.offset < 0 ||
+    yField.offset < 0 ||
+    zField.offset < 0 ||
+    xField.offset + 4 > msg.point_step ||
+    yField.offset + 4 > msg.point_step ||
+    zField.offset + 4 > msg.point_step
+  ) {
     return { positions: new Float32Array(0), colors: new Float32Array(0), count: 0 };
   }
 
@@ -123,7 +157,16 @@ export function parsePointCloud2(
 
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const littleEndian = !msg.is_bigendian;
-  const channelField = config.channel === "z" ? zField : fieldMap.get(config.channel);
+  const rawChannelField =
+    config.channel === "z" ? zField : fieldMap.get(config.channel);
+  const channelSize = rawChannelField ? fieldByteSize(rawChannelField.datatype) : 0;
+  const channelField =
+    rawChannelField &&
+    rawChannelField.offset >= 0 &&
+    channelSize > 0 &&
+    rawChannelField.offset + channelSize <= msg.point_step
+      ? rawChannelField
+      : undefined;
 
   const rawPositions = new Float32Array(totalPoints * 3);
   const channelValues = new Float32Array(totalPoints);

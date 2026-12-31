@@ -67,6 +67,10 @@ export function parsePgm(buffer: ArrayBuffer): ParsedPgm {
   }
 
   const pixelCount = width * height;
+  const MAX_PGM_PIXELS = 67_108_864; // 8192 x 8192
+  if (pixelCount > MAX_PGM_PIXELS) {
+    throw new Error(`PGM dimensions exceed maximum supported pixel count (${MAX_PGM_PIXELS}).`);
+  }
   const rgba = new Uint8ClampedArray(pixelCount * 4);
 
   if (magic === "P5") {

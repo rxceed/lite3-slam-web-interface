@@ -2,15 +2,11 @@
 
 import { useEffect, useRef } from "react";
 import * as THREE from "three";
-import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 import { Potree, type PointCloudOctree } from "potree-core";
-import { Ros, Topic } from "roslib";
+import { Topic, type Ros } from "roslib";
 import { parsePointCloud2, type RosPointCloud2Message } from "@/lib/pointCloudParser";
 import {
-  BACKGROUND_COLOR,
   FIXED_FRAME,
-  GRID_CONFIG,
-  INITIAL_VIEW,
   MARKER_NAMESPACES,
   MARKER_TOPIC,
   POINTCLOUD_TOPICS,
@@ -18,6 +14,11 @@ import {
   type DisplayState,
   type LogEntry,
 } from "@/lib/rvizConfig";
+import {
+  createTfVisualManager,
+  createZUpViewport,
+  disposeObject3D,
+} from "@/lib/threeScene";
 import { TFTree, normalizeFrameId, type RosTFMessage } from "@/lib/tfTree";
 
 interface RosVector3 {
@@ -65,53 +66,14 @@ export interface LoadedPotreeCloud {
 }
 
 interface SlamViewerProps {
-  rosbridgeUrl: string;
+  ros: Ros | null;
   displayState: DisplayState;
   resetCameraSeq: number;
   potreeLoadRequest: PotreeLoadRequest | null;
   potreeVisibility: Record<string, boolean>;
-  onRosStatusChange: (status: "connecting" | "connected" | "disconnected" | "error") => void;
   onPointCountsChange: (counts: Record<string, number>) => void;
   onPotreeLoaded: (cloud: LoadedPotreeCloud) => void;
   onLog: (level: LogEntry["level"], message: string) => void;
-}
-
-function createTextSprite(text: string): THREE.Sprite {
-  const canvas = document.createElement("canvas");
-  canvas.width = 256;
-  canvas.height = 64;
-  const ctx = canvas.getContext("2d");
-  if (ctx) {
-    ctx.font = "bold 26px monospace";
-    ctx.textAlign = "center";
-    ctx.textBaseline = "middle";
-    ctx.fillStyle = "rgba(0, 0, 0, 0.55)";
-    ctx.fillRect(24, 10, 208, 44);
-    ctx.fillStyle = "#f4f4f5";
-    ctx.fillText(text, 128, 32);
-  }
-  const texture = new THREE.CanvasTexture(canvas);
-  const material = new THREE.SpriteMaterial({ map: texture, depthTest: false });
-  const sprite = new THREE.Sprite(material);
-  sprite.scale.set(2.4, 0.6, 1);
-  return sprite;
-}
-
-function disposeObject3D(obj: THREE.Object3D): void {
-  obj.traverse((child) => {
-    const mesh = child as THREE.Mesh;
-    if (mesh.geometry) {
-      mesh.geometry.dispose();
-    }
-    if (mesh.material) {
-      const materials = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
-      for (const mat of materials) {
-        const spriteMat = mat as THREE.SpriteMaterial;
-        if (spriteMat.map) spriteMat.map.dispose();
-        mat.dispose();
-      }
-    }
-  });
 }
 
 function buildMarkerObject(marker: RosMarker): THREE.Object3D | null {
@@ -227,12 +189,11 @@ function buildMarkerObject(marker: RosMarker): THREE.Object3D | null {
 }
 
 export function SlamViewer({
-  rosbridgeUrl,
+  ros,
   displayState,
   resetCameraSeq,
   potreeLoadRequest,
   potreeVisibility,
-  onRosStatusChange,
   onPointCountsChange,
   onPotreeLoaded,
   onLog,
@@ -242,7 +203,6 @@ export function SlamViewer({
   const potreeVisibilityRef = useRef<Record<string, boolean>>(potreeVisibility);
 
   const callbacksRef = useRef({
-    onRosStatusChange,
     onPointCountsChange,
     onPotreeLoaded,
     onLog,
@@ -255,12 +215,11 @@ export function SlamViewer({
 
   useEffect(() => {
     callbacksRef.current = {
-      onRosStatusChange,
       onPointCountsChange,
       onPotreeLoaded,
       onLog,
     };
-  }, [onRosStatusChange, onPointCountsChange, onPotreeLoaded, onLog]);
+  }, [onPointCountsChange, onPotreeLoaded, onLog]);
 
   const sceneApiRef = useRef<{
     resetCamera: () => void;
@@ -268,103 +227,36 @@ export function SlamViewer({
     syncVisibility: (state: DisplayState, pVis: Record<string, boolean>) => void;
   } | null>(null);
 
+  const sceneDataRef = useRef<{
+    tfTree: TFTree;
+    pcObjects: Map<string, { points: THREE.Points; frameId: string; count: number }>;
+    markersRoot: THREE.Group;
+    markerNamespaceGroups: Map<string, THREE.Group>;
+    markerItems: Map<
+      string,
+      { obj: THREE.Object3D; ns: string; frameId: string; localMatrix: THREE.Matrix4 }
+    >;
+    countsSnapshot: Record<string, number>;
+  } | null>(null);
+
   useEffect(() => {
     const container = containerRef.current;
     if (!container) return;
 
-    const scene = new THREE.Scene();
-    scene.background = new THREE.Color(BACKGROUND_COLOR);
+    const viewport = createZUpViewport(container, { ambientIntensity: 0.8 });
+    const { scene, camera, renderer, controls, gridHelper, resetOrbitView } =
+      viewport;
+    resetOrbitView();
 
-    const width = Math.max(1, container.clientWidth);
-    const height = Math.max(1, container.clientHeight);
-
-    const camera = new THREE.PerspectiveCamera(50, width / height, 0.01, 2000);
-    camera.up.set(0, 0, 1);
-
-    const renderer = new THREE.WebGLRenderer({ antialias: true });
-    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
-    renderer.setSize(width, height);
-    container.appendChild(renderer.domElement);
-
-    const controls = new OrbitControls(camera, renderer.domElement);
-    controls.enableDamping = true;
-    controls.dampingFactor = 0.08;
-
-    const resetCamera = () => {
-      const { distance, pitch, yaw, focalPoint } = INITIAL_VIEW;
-      const fx = focalPoint[0];
-      const fy = focalPoint[1];
-      const fz = focalPoint[2];
-      camera.position.set(
-        fx + distance * Math.cos(pitch) * Math.cos(yaw),
-        fy + distance * Math.cos(pitch) * Math.sin(yaw),
-        fz + distance * Math.sin(pitch)
-      );
-      controls.target.set(fx, fy, fz);
-      controls.update();
-    };
-    resetCamera();
-
-    // Lighting for shaded markers
-    scene.add(new THREE.AmbientLight(0xffffff, 0.8));
     const dirLight = new THREE.DirectionalLight(0xffffff, 0.6);
     dirLight.position.set(15, 20, 30);
     scene.add(dirLight);
 
-    // XY Grid matching .rviz (50 cells * 10m = 500m)
-    const gridSize = GRID_CONFIG.cellSize * GRID_CONFIG.planeCellCount;
-    const gridHelper = new THREE.GridHelper(
-      gridSize,
-      GRID_CONFIG.planeCellCount,
-      GRID_CONFIG.color,
-      GRID_CONFIG.color
-    );
-    gridHelper.rotation.x = Math.PI / 2;
-    const gridMat = gridHelper.material as THREE.Material;
-    gridMat.transparent = true;
-    gridMat.opacity = GRID_CONFIG.alpha;
-    scene.add(gridHelper);
-
-    // TF Group
-    const tfGroup = new THREE.Group();
-    scene.add(tfGroup);
     const tfTree = new TFTree();
-    const tfVisuals = new Map<
-      string,
-      {
-        axes: THREE.AxesHelper;
-        label: THREE.Sprite;
-        arrowLine: THREE.Line;
-      }
-    >();
-
-    const ensureTfVisual = (frameId: string) => {
-      const existing = tfVisuals.get(frameId);
-      if (existing) return existing;
-
-      const axes = new THREE.AxesHelper(1);
-      const label = createTextSprite(frameId);
-      const arrowGeo = new THREE.BufferGeometry();
-      arrowGeo.setAttribute(
-        "position",
-        new THREE.BufferAttribute(new Float32Array(6), 3)
-      );
-      const arrowMat = new THREE.LineBasicMaterial({ color: 0xfacc15 });
-      const arrowLine = new THREE.Line(arrowGeo, arrowMat);
-      arrowLine.frustumCulled = false;
-
-      tfGroup.add(axes);
-      tfGroup.add(label);
-      tfGroup.add(arrowLine);
-
-      const created = { axes, label, arrowLine };
-      tfVisuals.set(frameId, created);
-      return created;
-    };
-
-    for (const frame of TF_FRAMES) {
-      ensureTfVisual(frame);
-    }
+    const { tfGroup, tfVisuals, updateTfVisuals } = createTfVisualManager(
+      scene,
+      TF_FRAMES
+    );
 
     // PointCloud2 Objects
     const pcObjects = new Map<string, { points: THREE.Points; frameId: string; count: number }>();
@@ -401,6 +293,15 @@ export function SlamViewer({
       { obj: THREE.Object3D; ns: string; frameId: string; localMatrix: THREE.Matrix4 }
     >();
 
+    sceneDataRef.current = {
+      tfTree,
+      pcObjects,
+      markersRoot,
+      markerNamespaceGroups,
+      markerItems,
+      countsSnapshot,
+    };
+
     // Potree Instance
     const potree = new Potree();
     const potreeClouds = new Map<string, { pco: PointCloudOctree; visible: boolean }>();
@@ -408,6 +309,23 @@ export function SlamViewer({
     const loadPotree = (rawUrl: string) => {
       const trimmed = rawUrl.trim();
       if (!trimmed) return;
+
+      let validUrl = /^(?!\/\/)\//.test(trimmed);
+      if (!validUrl) {
+        try {
+          const parsed = new URL(trimmed);
+          validUrl = parsed.protocol === "http:" || parsed.protocol === "https:";
+        } catch {
+          validUrl = false;
+        }
+      }
+      if (!validUrl) {
+        callbacksRef.current.onLog(
+          "error",
+          "Invalid Potree cloud URL (must be a relative /path or http(s):// URL)."
+        );
+        return;
+      }
 
       const lastSlash = trimmed.lastIndexOf("/");
       const fileName = lastSlash >= 0 ? trimmed.slice(lastSlash + 1) : trimmed;
@@ -434,7 +352,7 @@ export function SlamViewer({
     };
 
     const syncVisibility = (state: DisplayState, pVis: Record<string, boolean>) => {
-      gridHelper.visible = state.grid;
+      if (gridHelper) gridHelper.visible = state.grid;
       tfGroup.visible = state.tf.enabled;
 
       for (const [frameId, visual] of tfVisuals.entries()) {
@@ -461,62 +379,31 @@ export function SlamViewer({
       }
     };
 
-    sceneApiRef.current = { resetCamera, loadPotree, syncVisibility };
+    sceneApiRef.current = { resetCamera: resetOrbitView, loadPotree, syncVisibility };
     syncVisibility(displayStateRef.current, potreeVisibilityRef.current);
 
-    // ResizeObserver
-    const resizeObserver = new ResizeObserver((entries) => {
-      const entry = entries[0];
-      if (!entry) return;
-      const w = Math.max(1, entry.contentRect.width);
-      const h = Math.max(1, entry.contentRect.height);
-      camera.aspect = w / h;
-      camera.updateProjectionMatrix();
-      renderer.setSize(w, h);
-    });
-    resizeObserver.observe(container);
-
-    // Animation loop
     let animId = 0;
     const renderLoop = () => {
       animId = requestAnimationFrame(renderLoop);
 
-      // Update TF transforms
       const tfStates = tfTree.getFrameStates(TF_FRAMES, FIXED_FRAME);
-      for (const st of tfStates) {
-        const visual = ensureTfVisual(st.frameId);
-        visual.axes.position.copy(st.position);
-        visual.axes.quaternion.setFromRotationMatrix(st.matrix);
-        visual.label.position.set(st.position.x, st.position.y, st.position.z + 0.65);
+      updateTfVisuals(tfStates, FIXED_FRAME, {
+        enabled: displayStateRef.current.tf.enabled,
+        showArrows: displayStateRef.current.tf.showArrows,
+        isFrameEnabled: (id) => displayStateRef.current.tf.frames[id] ?? true,
+      });
 
-        if (st.parentPosition && st.frameId !== FIXED_FRAME) {
-          const posAttr = visual.arrowLine.geometry.getAttribute("position") as THREE.BufferAttribute;
-          posAttr.setXYZ(0, st.parentPosition.x, st.parentPosition.y, st.parentPosition.z);
-          posAttr.setXYZ(1, st.position.x, st.position.y, st.position.z);
-          posAttr.needsUpdate = true;
-          visual.arrowLine.visible =
-            displayStateRef.current.tf.enabled &&
-            (displayStateRef.current.tf.frames[st.frameId] ?? true) &&
-            displayStateRef.current.tf.showArrows;
-        } else {
-          visual.arrowLine.visible = false;
-        }
-      }
-
-      // Update PointCloud2 transforms against TF tree
       for (const entry of pcObjects.values()) {
         entry.points.matrix.copy(tfTree.getWorldMatrix(entry.frameId, FIXED_FRAME));
         entry.points.matrixWorldNeedsUpdate = true;
       }
 
-      // Update Marker transforms against TF tree
       for (const item of markerItems.values()) {
         const frameMat = tfTree.getWorldMatrix(item.frameId, FIXED_FRAME);
         item.obj.matrix.multiplyMatrices(frameMat, item.localMatrix);
         item.obj.matrixWorldNeedsUpdate = true;
       }
 
-      // Update Potree octree clouds
       if (potreeClouds.size > 0) {
         const activeClouds = Array.from(potreeClouds.values())
           .filter((c) => c.visible)
@@ -531,146 +418,138 @@ export function SlamViewer({
     };
     animId = requestAnimationFrame(renderLoop);
 
-    // Connect roslibjs
-    callbacksRef.current.onRosStatusChange("connecting");
-    callbacksRef.current.onLog("info", `Connecting to rosbridge at ${rosbridgeUrl}...`);
-    const ros = new Ros({ url: rosbridgeUrl });
-    const subscriptions: Topic[] = [];
-
-    const setupSubscriptions = () => {
-      const handleTf = (msg: RosTFMessage) => {
-        tfTree.updateFromTFMessage(msg);
-      };
-
-      const tfTopic = new Topic<RosTFMessage>({
-        ros,
-        name: "/tf",
-        messageType: "tf2_msgs/TFMessage",
-      });
-      tfTopic.subscribe(handleTf);
-      subscriptions.push(tfTopic as unknown as Topic);
-
-      const tfStaticTopic = new Topic<RosTFMessage>({
-        ros,
-        name: "/tf_static",
-        messageType: "tf2_msgs/TFMessage",
-      });
-      tfStaticTopic.subscribe(handleTf);
-      subscriptions.push(tfStaticTopic as unknown as Topic);
-
-      for (const cfg of POINTCLOUD_TOPICS) {
-        const pcTopic = new Topic<RosPointCloud2Message>({
-          ros,
-          name: cfg.topic,
-          messageType: "sensor_msgs/PointCloud2",
-          queue_length: cfg.queueSize,
-        });
-        pcTopic.subscribe((msg) => {
-          const parsed = parsePointCloud2(msg, cfg);
-          const entry = pcObjects.get(cfg.topic);
-          if (!entry) return;
-
-          entry.frameId = normalizeFrameId(msg.header?.frame_id || FIXED_FRAME);
-          entry.count = parsed.count;
-          entry.points.geometry.setAttribute(
-            "position",
-            new THREE.BufferAttribute(parsed.positions, 3)
-          );
-          entry.points.geometry.setAttribute(
-            "color",
-            new THREE.BufferAttribute(parsed.colors, 3)
-          );
-          entry.points.geometry.computeBoundingSphere();
-
-          countsSnapshot[cfg.topic] = parsed.count;
-          callbacksRef.current.onPointCountsChange({ ...countsSnapshot });
-        });
-        subscriptions.push(pcTopic as unknown as Topic);
-      }
-
-      const markerTopic = new Topic<RosMarkerArray>({
-        ros,
-        name: MARKER_TOPIC,
-        messageType: "visualization_msgs/MarkerArray",
-        queue_length: 100,
-      });
-      markerTopic.subscribe((msg) => {
-        if (!msg?.markers) return;
-        for (const marker of msg.markers) {
-          const ns = marker.ns || "default";
-          const key = `${ns}:${marker.id}`;
-
-          if (marker.action === 3) {
-            for (const [k, existing] of markerItems.entries()) {
-              existing.obj.parent?.remove(existing.obj);
-              disposeObject3D(existing.obj);
-              markerItems.delete(k);
-            }
-            continue;
-          }
-
-          const existing = markerItems.get(key);
-          if (existing) {
-            existing.obj.parent?.remove(existing.obj);
-            disposeObject3D(existing.obj);
-            markerItems.delete(key);
-          }
-
-          if (marker.action === 2) continue;
-
-          const obj = buildMarkerObject(marker);
-          if (!obj) continue;
-
-          let nsGroup = markerNamespaceGroups.get(ns);
-          if (!nsGroup) {
-            nsGroup = new THREE.Group();
-            nsGroup.visible = displayStateRef.current.markers.namespaces[ns] ?? true;
-            markersRoot.add(nsGroup);
-            markerNamespaceGroups.set(ns, nsGroup);
-          }
-
-          obj.matrixAutoUpdate = false;
-          const pos = marker.pose?.position ?? { x: 0, y: 0, z: 0 };
-          const ori = marker.pose?.orientation ?? { x: 0, y: 0, z: 0, w: 1 };
-          const localMatrix = new THREE.Matrix4().compose(
-            new THREE.Vector3(pos.x, pos.y, pos.z),
-            new THREE.Quaternion(ori.x, ori.y, ori.z, ori.w).normalize(),
-            new THREE.Vector3(1, 1, 1)
-          );
-
-          nsGroup.add(obj);
-          markerItems.set(key, {
-            obj,
-            ns,
-            frameId: normalizeFrameId(marker.header?.frame_id || FIXED_FRAME),
-            localMatrix,
-          });
-        }
-      });
-      subscriptions.push(markerTopic as unknown as Topic);
-    };
-
-    ros.on("connection", () => {
-      callbacksRef.current.onRosStatusChange("connected");
-      callbacksRef.current.onLog("info", `Connected to rosbridge (${rosbridgeUrl}).`);
-      setupSubscriptions();
-    });
-
-    ros.on("error", () => {
-      callbacksRef.current.onRosStatusChange("error");
-      callbacksRef.current.onLog("error", `Rosbridge connection error (${rosbridgeUrl}).`);
-    });
-
-    ros.on("close", () => {
-      callbacksRef.current.onRosStatusChange("disconnected");
-      callbacksRef.current.onLog("warn", "Disconnected from rosbridge.");
-    });
-
     return () => {
       cancelAnimationFrame(animId);
-      resizeObserver.disconnect();
       sceneApiRef.current = null;
+      sceneDataRef.current = null;
+      viewport.dispose();
+    };
+  }, []);
 
+  useEffect(() => {
+    const data = sceneDataRef.current;
+    if (!ros || !data) return;
+
+    const {
+      tfTree,
+      pcObjects,
+      markersRoot,
+      markerNamespaceGroups,
+      markerItems,
+      countsSnapshot,
+    } = data;
+    const subscriptions: Topic[] = [];
+
+    const handleTf = (msg: RosTFMessage) => tfTree.updateFromTFMessage(msg);
+
+    const tfTopic = new Topic<RosTFMessage>({
+      ros,
+      name: "/tf",
+      messageType: "tf2_msgs/TFMessage",
+    });
+    tfTopic.subscribe(handleTf);
+    subscriptions.push(tfTopic as unknown as Topic);
+
+    const tfStaticTopic = new Topic<RosTFMessage>({
+      ros,
+      name: "/tf_static",
+      messageType: "tf2_msgs/TFMessage",
+    });
+    tfStaticTopic.subscribe(handleTf);
+    subscriptions.push(tfStaticTopic as unknown as Topic);
+
+    for (const cfg of POINTCLOUD_TOPICS) {
+      const pcTopic = new Topic<RosPointCloud2Message>({
+        ros,
+        name: cfg.topic,
+        messageType: "sensor_msgs/PointCloud2",
+        queue_length: cfg.queueSize,
+      });
+      pcTopic.subscribe((msg) => {
+        const parsed = parsePointCloud2(msg, cfg);
+        const entry = pcObjects.get(cfg.topic);
+        if (!entry) return;
+
+        entry.frameId = normalizeFrameId(msg.header?.frame_id || FIXED_FRAME);
+        entry.count = parsed.count;
+        entry.points.geometry.setAttribute(
+          "position",
+          new THREE.BufferAttribute(parsed.positions, 3)
+        );
+        entry.points.geometry.setAttribute(
+          "color",
+          new THREE.BufferAttribute(parsed.colors, 3)
+        );
+        entry.points.geometry.computeBoundingSphere();
+
+        countsSnapshot[cfg.topic] = parsed.count;
+        callbacksRef.current.onPointCountsChange({ ...countsSnapshot });
+      });
+      subscriptions.push(pcTopic as unknown as Topic);
+    }
+
+    const markerTopic = new Topic<RosMarkerArray>({
+      ros,
+      name: MARKER_TOPIC,
+      messageType: "visualization_msgs/MarkerArray",
+      queue_length: 100,
+    });
+    markerTopic.subscribe((msg) => {
+      if (!msg?.markers) return;
+      for (const marker of msg.markers) {
+        const ns = marker.ns || "default";
+        const key = `${ns}:${marker.id}`;
+
+        if (marker.action === 3) {
+          for (const [k, existing] of markerItems.entries()) {
+            existing.obj.parent?.remove(existing.obj);
+            disposeObject3D(existing.obj);
+            markerItems.delete(k);
+          }
+          continue;
+        }
+
+        const existing = markerItems.get(key);
+        if (existing) {
+          existing.obj.parent?.remove(existing.obj);
+          disposeObject3D(existing.obj);
+          markerItems.delete(key);
+        }
+
+        if (marker.action === 2) continue;
+
+        const obj = buildMarkerObject(marker);
+        if (!obj) continue;
+
+        let nsGroup = markerNamespaceGroups.get(ns);
+        if (!nsGroup) {
+          nsGroup = new THREE.Group();
+          nsGroup.visible = displayStateRef.current.markers.namespaces[ns] ?? true;
+          markersRoot.add(nsGroup);
+          markerNamespaceGroups.set(ns, nsGroup);
+        }
+
+        obj.matrixAutoUpdate = false;
+        const pos = marker.pose?.position ?? { x: 0, y: 0, z: 0 };
+        const ori = marker.pose?.orientation ?? { x: 0, y: 0, z: 0, w: 1 };
+        const localMatrix = new THREE.Matrix4().compose(
+          new THREE.Vector3(pos.x, pos.y, pos.z),
+          new THREE.Quaternion(ori.x, ori.y, ori.z, ori.w).normalize(),
+          new THREE.Vector3(1, 1, 1)
+        );
+
+        nsGroup.add(obj);
+        markerItems.set(key, {
+          obj,
+          ns,
+          frameId: normalizeFrameId(marker.header?.frame_id || FIXED_FRAME),
+          localMatrix,
+        });
+      }
+    });
+    subscriptions.push(markerTopic as unknown as Topic);
+
+    return () => {
       for (const topic of subscriptions) {
         try {
           topic.unsubscribe();
@@ -678,20 +557,8 @@ export function SlamViewer({
           // ignore cleanup errors
         }
       }
-      try {
-        ros.close();
-      } catch {
-        // ignore close errors
-      }
-
-      controls.dispose();
-      disposeObject3D(scene);
-      renderer.dispose();
-      if (renderer.domElement.parentNode === container) {
-        container.removeChild(renderer.domElement);
-      }
     };
-  }, [rosbridgeUrl]);
+  }, [ros]);
 
   useEffect(() => {
     sceneApiRef.current?.syncVisibility(displayState, potreeVisibility);

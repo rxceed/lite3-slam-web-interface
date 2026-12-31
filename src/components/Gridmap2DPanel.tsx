@@ -1,30 +1,23 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Ros, Topic } from "roslib";
-import type { LogEntry } from "@/lib/rvizConfig";
-
-interface OccupancyGridMessage {
-  header?: { frame_id?: string };
-  info: {
-    resolution: number;
-    width: number;
-    height: number;
-    origin?: {
-      position?: { x: number; y: number; z: number };
-    };
-  };
-  data: number[];
-}
+import { Topic, type Ros } from "roslib";
+import {
+  fitCanvasViewport,
+  observeCanvasSize,
+  renderOccupancyGridToCanvas,
+  zoomCanvasViewport,
+  type Viewport2D,
+} from "@/lib/canvas2d";
+import type { OccupancyGridMessage } from "@/lib/rvizConfig";
 
 interface Gridmap2DPanelProps {
-  rosbridgeUrl: string;
-  onLog: (level: LogEntry["level"], message: string) => void;
+  ros: Ros | null;
 }
 
 const GRIDMAP_TOPICS = ["/projected_map", "/map"] as const;
 
-export function Gridmap2DPanel({ rosbridgeUrl, onLog }: Gridmap2DPanelProps) {
+export function Gridmap2DPanel({ ros }: Gridmap2DPanelProps) {
   const [topicName, setTopicName] = useState<string>("/projected_map");
   const [mapInfo, setMapInfo] = useState<{
     width: number;
@@ -35,17 +28,8 @@ export function Gridmap2DPanel({ rosbridgeUrl, onLog }: Gridmap2DPanelProps) {
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const offscreenRef = useRef<HTMLCanvasElement | null>(null);
-  const viewRef = useRef({ scale: 1, offsetX: 0, offsetY: 0, fitted: false });
-  const dragRef = useRef<{ active: boolean; x: number; y: number }>({
-    active: false,
-    x: 0,
-    y: 0,
-  });
-
-  const onLogRef = useRef(onLog);
-  useEffect(() => {
-    onLogRef.current = onLog;
-  }, [onLog]);
+  const viewRef = useRef<Viewport2D>({ scale: 1, offsetX: 0, offsetY: 0, fitted: false });
+  const dragRef = useRef({ active: false, x: 0, y: 0 });
 
   const drawFrame = useCallback(() => {
     const canvas = canvasRef.current;
@@ -70,16 +54,7 @@ export function Gridmap2DPanel({ rosbridgeUrl, onLog }: Gridmap2DPanelProps) {
     }
 
     if (!viewRef.current.fitted) {
-      const pad = 24;
-      const sx = (canvas.width - pad) / offscreen.width;
-      const sy = (canvas.height - pad) / offscreen.height;
-      const scale = Math.max(0.1, Math.min(sx, sy));
-      viewRef.current = {
-        scale,
-        offsetX: (canvas.width - offscreen.width * scale) / 2,
-        offsetY: (canvas.height - offscreen.height * scale) / 2,
-        fitted: true,
-      };
+      viewRef.current = fitCanvasViewport(canvas, offscreen.width, offscreen.height);
     }
 
     const { scale, offsetX, offsetY } = viewRef.current;
@@ -91,146 +66,47 @@ export function Gridmap2DPanel({ rosbridgeUrl, onLog }: Gridmap2DPanelProps) {
     ctx.restore();
   }, [topicName]);
 
-  const resetView = useCallback(() => {
-    viewRef.current.fitted = false;
-    drawFrame();
-  }, [drawFrame]);
-
   useEffect(() => {
     const canvas = canvasRef.current;
-    if (!canvas || !canvas.parentElement) return;
-
-    const resize = () => {
-      const parent = canvas.parentElement;
-      if (!parent) return;
-      canvas.width = Math.max(1, parent.clientWidth);
-      canvas.height = Math.max(1, parent.clientHeight);
-      drawFrame();
-    };
-    resize();
-
-    const ro = new ResizeObserver(resize);
-    ro.observe(canvas.parentElement);
-    return () => ro.disconnect();
+    if (!canvas) return;
+    return observeCanvasSize(canvas, drawFrame);
   }, [drawFrame]);
 
   useEffect(() => {
     offscreenRef.current = null;
     viewRef.current.fitted = false;
+    drawFrame();
+    if (!ros) return;
 
-    const ros = new Ros({ url: rosbridgeUrl });
-    let topic: Topic<OccupancyGridMessage> | null = null;
-
-    ros.on("connection", () => {
-      topic = new Topic<OccupancyGridMessage>({
-        ros,
-        name: topicName,
-        messageType: "nav_msgs/OccupancyGrid",
-        queue_length: 1,
-      });
-
-      topic.subscribe((msg) => {
-        const w = msg.info?.width ?? 0;
-        const h = msg.info?.height ?? 0;
-        if (w <= 0 || h <= 0 || !Array.isArray(msg.data)) return;
-
-        let offscreen = offscreenRef.current;
-        if (!offscreen) {
-          offscreen = document.createElement("canvas");
-          offscreenRef.current = offscreen;
-        }
-        if (offscreen.width !== w || offscreen.height !== h) {
-          offscreen.width = w;
-          offscreen.height = h;
-          viewRef.current.fitted = false;
-        }
-
-        const octx = offscreen.getContext("2d");
-        if (!octx) return;
-        const img = octx.createImageData(w, h);
-        const out = img.data;
-        const data = msg.data;
-
-        for (let y = 0; y < h; y++) {
-          const srcRow = y * w;
-          // Flip Y so ROS +Y points upward in the 2D canvas
-          const dstRow = (h - 1 - y) * w;
-          for (let x = 0; x < w; x++) {
-            const val = data[srcRow + x];
-            let r = 75;
-            let g = 85;
-            let b = 99;
-            if (val === 0) {
-              r = 244;
-              g = 244;
-              b = 245;
-            } else if (val >= 100) {
-              r = 15;
-              g = 23;
-              b = 42;
-            } else if (val > 0) {
-              const shade = Math.round(244 - (val / 100) * 229);
-              r = shade;
-              g = shade;
-              b = shade;
-            }
-            const idx = (dstRow + x) * 4;
-            out[idx] = r;
-            out[idx + 1] = g;
-            out[idx + 2] = b;
-            out[idx + 3] = 255;
-          }
-        }
-
-        octx.putImageData(img, 0, 0);
-        setMapInfo({
-          width: w,
-          height: h,
-          resolution: msg.info.resolution ?? 0.05,
-          frameId: msg.header?.frame_id || "map",
-        });
-        drawFrame();
-      });
+    const topic = new Topic<OccupancyGridMessage>({
+      ros,
+      name: topicName,
+      messageType: "nav_msgs/OccupancyGrid",
+      queue_length: 1,
     });
 
-    ros.on("error", () => {
-      onLogRef.current("warn", `2D Gridmap subscriber error on ${topicName}.`);
+    topic.subscribe((msg) => {
+      const rendered = renderOccupancyGridToCanvas(msg, offscreenRef.current);
+      if (!rendered) return;
+      offscreenRef.current = rendered.canvas;
+      if (rendered.resized) viewRef.current.fitted = false;
+      setMapInfo({
+        width: rendered.canvas.width,
+        height: rendered.canvas.height,
+        resolution: msg.info.resolution ?? 0.05,
+        frameId: msg.header?.frame_id || "map",
+      });
+      drawFrame();
     });
 
     return () => {
-      if (topic) {
-        try {
-          topic.unsubscribe();
-        } catch {
-          // ignore
-        }
-      }
       try {
-        ros.close();
+        topic.unsubscribe();
       } catch {
         // ignore
       }
     };
-  }, [rosbridgeUrl, topicName, drawFrame]);
-
-  const handleWheel = (e: React.WheelEvent<HTMLCanvasElement>) => {
-    const canvas = canvasRef.current;
-    if (!canvas) return;
-    const rect = canvas.getBoundingClientRect();
-    const mx = e.clientX - rect.left;
-    const my = e.clientY - rect.top;
-    const factor = e.deltaY < 0 ? 1.15 : 1 / 1.15;
-    const prev = viewRef.current;
-    const nextScale = Math.max(0.05, Math.min(40, prev.scale * factor));
-    const ratio = nextScale / prev.scale;
-    viewRef.current = {
-      scale: nextScale,
-      offsetX: mx - (mx - prev.offsetX) * ratio,
-      offsetY: my - (my - prev.offsetY) * ratio,
-      fitted: true,
-    };
-    drawFrame();
-  };
+  }, [ros, topicName, drawFrame]);
 
   return (
     <div className="flex h-full flex-col border-l border-zinc-800 bg-zinc-900">
@@ -260,7 +136,10 @@ export function Gridmap2DPanel({ rosbridgeUrl, onLog }: Gridmap2DPanelProps) {
           )}
           <button
             type="button"
-            onClick={resetView}
+            onClick={() => {
+              viewRef.current.fitted = false;
+              drawFrame();
+            }}
             className="rounded border border-zinc-700 bg-zinc-800 px-2 py-0.5 text-[11px] text-zinc-200 hover:bg-zinc-700"
           >
             Fit
@@ -271,7 +150,18 @@ export function Gridmap2DPanel({ rosbridgeUrl, onLog }: Gridmap2DPanelProps) {
       <div className="relative min-h-0 flex-1 bg-[#1e1e1e]">
         <canvas
           ref={canvasRef}
-          onWheel={handleWheel}
+          onWheel={(e) => {
+            const canvas = canvasRef.current;
+            if (!canvas) return;
+            viewRef.current = zoomCanvasViewport(
+              viewRef.current,
+              canvas,
+              e.clientX,
+              e.clientY,
+              e.deltaY
+            );
+            drawFrame();
+          }}
           onMouseDown={(e) => {
             dragRef.current = { active: true, x: e.clientX, y: e.clientY };
           }}

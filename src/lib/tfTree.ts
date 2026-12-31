@@ -149,9 +149,4 @@ export class TFTree {
     }
     return states;
   }
-
-  clear(): void {
-    this.adj.clear();
-    this.parents.clear();
-  }
 }

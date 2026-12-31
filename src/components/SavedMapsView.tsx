@@ -2,28 +2,26 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import * as THREE from "three";
-import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 import { PCDLoader } from "three/examples/jsm/loaders/PCDLoader.js";
-import { Potree } from "potree-core";
+import {
+  fitCanvasViewport,
+  observeCanvasSize,
+  zoomCanvasViewport,
+  type Viewport2D,
+} from "@/lib/canvas2d";
 import {
   parseMapYaml,
   parsePgm,
   type MapYamlMetadata,
 } from "@/lib/pgmParser";
 import { hsvToRgb } from "@/lib/pointCloudParser";
-import {
-  BACKGROUND_COLOR,
-  GRID_CONFIG,
-  type AppSettings,
-  type LogEntry,
-  type SessionCredentials,
+import type {
+  AppSettings,
+  LogEntry,
+  RemoteMapFileEntry,
+  SessionCredentials,
 } from "@/lib/rvizConfig";
-
-interface RemoteMapFileEntry {
-  name: string;
-  size: number;
-  mtime: number;
-}
+import { createZUpViewport } from "@/lib/threeScene";
 
 interface SavedMapsViewProps {
   session: SessionCredentials;
@@ -106,7 +104,7 @@ export function SavedMapsView({
 
   const pgmCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const pgmOffscreenRef = useRef<HTMLCanvasElement | null>(null);
-  const pgmViewRef = useRef({ scale: 1, offsetX: 0, offsetY: 0, fitted: false });
+  const pgmViewRef = useRef<Viewport2D>({ scale: 1, offsetX: 0, offsetY: 0, fitted: false });
   const pgmDragRef = useRef({ active: false, x: 0, y: 0 });
 
   const pcdContainerRef = useRef<HTMLDivElement | null>(null);
@@ -144,16 +142,7 @@ export function SavedMapsView({
     }
 
     if (!pgmViewRef.current.fitted) {
-      const pad = 24;
-      const sx = (canvas.width - pad) / offscreen.width;
-      const sy = (canvas.height - pad) / offscreen.height;
-      const scale = Math.max(0.1, Math.min(sx, sy));
-      pgmViewRef.current = {
-        scale,
-        offsetX: (canvas.width - offscreen.width * scale) / 2,
-        offsetY: (canvas.height - offscreen.height * scale) / 2,
-        fitted: true,
-      };
+      pgmViewRef.current = fitCanvasViewport(canvas, offscreen.width, offscreen.height);
     }
 
     const { scale, offsetX, offsetY } = pgmViewRef.current;
@@ -167,54 +156,19 @@ export function SavedMapsView({
 
   useEffect(() => {
     const canvas = pgmCanvasRef.current;
-    if (!canvas || !canvas.parentElement) return;
-    const resize = () => {
-      if (!canvas.parentElement) return;
-      canvas.width = Math.max(1, canvas.parentElement.clientWidth);
-      canvas.height = Math.max(1, canvas.parentElement.clientHeight);
-      drawPgm();
-    };
-    resize();
-    const ro = new ResizeObserver(resize);
-    ro.observe(canvas.parentElement);
-    return () => ro.disconnect();
+    if (!canvas) return;
+    return observeCanvasSize(canvas, drawPgm);
   }, [drawPgm]);
 
-  // Setup Three.js + Potree PCD viewport
+  // Setup Three.js PCD viewport
   useEffect(() => {
     const container = pcdContainerRef.current;
     if (!container) return;
 
-    const scene = new THREE.Scene();
-    scene.background = new THREE.Color(BACKGROUND_COLOR);
-
-    const w = Math.max(1, container.clientWidth);
-    const h = Math.max(1, container.clientHeight);
-    const camera = new THREE.PerspectiveCamera(50, w / h, 0.01, 5000);
-    camera.up.set(0, 0, 1);
-
-    const renderer = new THREE.WebGLRenderer({ antialias: true });
-    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
-    renderer.setSize(w, h);
-    container.appendChild(renderer.domElement);
-
-    const controls = new OrbitControls(camera, renderer.domElement);
-    controls.enableDamping = true;
-    controls.dampingFactor = 0.08;
-
-    const grid = new THREE.GridHelper(
-      GRID_CONFIG.cellSize * GRID_CONFIG.planeCellCount,
-      GRID_CONFIG.planeCellCount,
-      GRID_CONFIG.color,
-      GRID_CONFIG.color
-    );
-    grid.rotation.x = Math.PI / 2;
-    (grid.material as THREE.Material).transparent = true;
-    (grid.material as THREE.Material).opacity = GRID_CONFIG.alpha;
-    scene.add(grid);
+    const viewport = createZUpViewport(container, { far: 5000 });
+    const { scene, camera, renderer, controls } = viewport;
     scene.add(new THREE.AxesHelper(1));
 
-    const potree = new Potree();
     let currentCloud: THREE.Points | null = null;
     let rawRgbBackup: THREE.BufferAttribute | null = null;
 
@@ -284,21 +238,9 @@ export function SavedMapsView({
       resetCamera: fitCameraToCloud,
     };
 
-    const ro = new ResizeObserver((entries) => {
-      const entry = entries[0];
-      if (!entry) return;
-      const nw = Math.max(1, entry.contentRect.width);
-      const nh = Math.max(1, entry.contentRect.height);
-      camera.aspect = nw / nh;
-      camera.updateProjectionMatrix();
-      renderer.setSize(nw, nh);
-    });
-    ro.observe(container);
-
     let animId = 0;
     const loop = () => {
       animId = requestAnimationFrame(loop);
-      void potree;
       controls.update();
       renderer.render(scene, camera);
     };
@@ -306,17 +248,8 @@ export function SavedMapsView({
 
     return () => {
       cancelAnimationFrame(animId);
-      ro.disconnect();
       pcdSceneApiRef.current = null;
-      if (currentCloud) {
-        currentCloud.geometry.dispose();
-        (currentCloud.material as THREE.Material).dispose();
-      }
-      controls.dispose();
-      renderer.dispose();
-      if (renderer.domElement.parentNode === container) {
-        container.removeChild(renderer.domElement);
-      }
+      viewport.dispose();
     };
   }, []);
 
@@ -624,19 +557,13 @@ export function SavedMapsView({
               onWheel={(e) => {
                 const canvas = pgmCanvasRef.current;
                 if (!canvas) return;
-                const rect = canvas.getBoundingClientRect();
-                const mx = e.clientX - rect.left;
-                const my = e.clientY - rect.top;
-                const factor = e.deltaY < 0 ? 1.15 : 1 / 1.15;
-                const prev = pgmViewRef.current;
-                const nextScale = Math.max(0.05, Math.min(40, prev.scale * factor));
-                const ratio = nextScale / prev.scale;
-                pgmViewRef.current = {
-                  scale: nextScale,
-                  offsetX: mx - (mx - prev.offsetX) * ratio,
-                  offsetY: my - (my - prev.offsetY) * ratio,
-                  fitted: true,
-                };
+                pgmViewRef.current = zoomCanvasViewport(
+                  pgmViewRef.current,
+                  canvas,
+                  e.clientX,
+                  e.clientY,
+                  e.deltaY
+                );
                 drawPgm();
               }}
               onMouseDown={(e) => {
